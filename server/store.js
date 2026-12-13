@@ -401,6 +401,12 @@ class MemoryStore {
       .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))
       .map((s) => ({ ...s }));
   }
+  async renameSession(id, userId, name) {
+    const s = this.sessions.get(id);
+    if (!s || s.userId !== userId || s.revoked) return null;
+    s.name = name;
+    return { ...s };
+  }
   async revokeSession(id, userId) {
     const s = this.sessions.get(id);
     if (!s || s.userId !== userId || s.revoked) return null;
@@ -1277,6 +1283,14 @@ class PgStore {
       [userId]
     );
     return rows.map(mapSession);
+  }
+  async renameSession(id, userId, name) {
+    const { rows } = await this.q(
+      `UPDATE berachat.sessions SET name=$1
+        WHERE id=$2 AND user_id=$3 AND revoked=FALSE RETURNING *`,
+      [name, id, userId]
+    );
+    return mapSession(rows[0]) || null;
   }
   async revokeSession(id, userId) {
     const { rows } = await this.q(

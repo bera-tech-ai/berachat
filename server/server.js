@@ -302,6 +302,29 @@ async function ensureBeraAi() {
   return beraAi;
 }
 
+/** Idempotent: every account always has Saved Messages + Bera AI DM.
+ *  Backfills accounts created before seeding / on an older server. */
+async function ensureSeedChats(user) {
+  if (!user || user.isSystem || user.isBot) return null;
+  let saved = await store.findSavedChat(user.id);
+  if (!saved) {
+    saved = await store.createChat({ type: 'saved', name: 'Saved Messages', ownerId: user.id });
+    await store.addMember(saved.id, user.id, 'owner');
+  }
+  const ai = await ensureBeraAi();
+  let dm = await store.findDm(user.id, ai.id);
+  if (!dm) {
+    dm = await store.createChat({ type: 'dm', ownerId: user.id });
+    await store.addMember(dm.id, user.id, 'member');
+    await store.addMember(dm.id, ai.id, 'member');
+    await store.createMessage({
+      chatId: dm.id, senderId: ai.id, type: 'text',
+      body: `Karibu BeraChat, ${user.name || user.username}! I'm Bera AI. Message me here any time \u2014 and use Saved Messages to keep notes for yourself.`,
+    });
+  }
+  return dm;
+}
+
 async function casperReply(text, user) {
   const url = process.env.CASPER_API_URL || process.env.CASPER_URL || null;
   const key = process.env.CASPER_API_KEY || process.env.CASPER_KEY || null;
@@ -655,19 +678,7 @@ async function handleRegister(req, res) {
     username, passwordHash: hashPassword(password), phone, name,
   });
 
-  // Saved Messages self-chat.
-  const saved = await store.createChat({ type: 'saved', name: 'Saved Messages', ownerId: user.id });
-  await store.addMember(saved.id, user.id, 'owner');
-
-  // Bera AI welcome DM.
-  const ai = await ensureBeraAi();
-  const dm = await store.createChat({ type: 'dm', ownerId: user.id });
-  await store.addMember(dm.id, user.id, 'member');
-  await store.addMember(dm.id, ai.id, 'member');
-  await store.createMessage({
-    chatId: dm.id, senderId: ai.id, type: 'text',
-    body: `Karibu BeraChat, ${name}! I'm Bera AI. Message me here any time — and use Saved Messages to keep notes for yourself.`,
-  });
+  await ensureSeedChats(user);
 
   const { token, device } = await issueSessionToken(user, body.deviceName);
   sendJson(res, 201, { token, user: publicUser(user, user.id), device });
@@ -685,6 +696,7 @@ async function handleLogin(req, res) {
   if (!user || !verifyPassword(password, user.passwordHash)) {
     throw new HttpError(401, 'Invalid username/phone or password');
   }
+  await ensureSeedChats(user).catch(() => {});
   const { token, device } = await issueSessionToken(user, body.deviceName);
   sendJson(res, 200, { token, user: publicUser(user, user.id), device });
 }
@@ -1196,7 +1208,14 @@ async function route(req, res) {
     return sendJson(res, 201, { chat: await serializeChat(chat, user.id) });
   }
 
+  if (method === 'POST' && pathname === '/api/bera-ai/open') {
+    const dm = await ensureSeedChats(user);
+    if (!dm) throw new HttpError(400, 'Bera AI is not available for this account');
+    return sendJson(res, 200, { chat: await serializeChat(dm, user.id) });
+  }
+
   if (method === 'GET' && pathname === '/api/chats') {
+    await ensureSeedChats(user).catch(() => {});
     const memberships = await store.getMemberships(user.id);
     const serialized = await Promise.all(memberships.map(async (m) => {
       const chat = await store.getChat(m.chatId);
@@ -1336,6 +1355,15 @@ async function route(req, res) {
     }
     if (!pair) throw new HttpError(500, 'Could not generate a pairing code');
     return sendJson(res, 201, { code: pair.code, expiresAt: pair.expiresAt });
+  }
+
+  if (method === 'PATCH' && seg[0] === 'api' && seg[1] === 'devices' && seg[2]) {
+    const body = await readJson(req);
+    const name = String(body.name || '').trim().slice(0, 60);
+    if (!name) throw new HttpError(400, 'Device name is required');
+    const renamed = await store.renameSession(seg[2], user.id, name);
+    if (!renamed) throw new HttpError(404, 'Device not found');
+    return sendJson(res, 200, { device: publicDevice(renamed, user.sessionId) });
   }
 
   if (method === 'DELETE' && seg[0] === 'api' && seg[1] === 'devices' && seg[2]) {

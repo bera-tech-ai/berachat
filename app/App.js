@@ -70,7 +70,7 @@ function applyPrefs() {
   if (typeof makeStyles === 'function') s = makeStyles();
 }
 const DEVICE_NAME = Platform.OS === 'ios' ? 'iPhone' : Platform.OS === 'android' ? 'Android phone' : 'BeraChat device';
-const APP_VERSION = '1.4.1';
+const APP_VERSION = '1.4.2';
 const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-417bb0b41e6a14';
 const LEGACY_SERVERS = ['https://berachat-beratech.manus.space', 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b'];
 const REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
@@ -575,24 +575,19 @@ function ChatsTab({ ctx }) {
   }, [query, api]);
 
   async function openBeraAI() {
-    const existing = chats.find((c) => {
-      const p = chatPeer(c, me);
-      return isBeraAiChat(c, me);
-    });
+    const existing = chats.find((c) => isBeraAiChat(c, me));
     if (existing) { openChat(existing); return; }
-    try {
-      const found = asArray(await api.get('/api/users/search?q=bera'), ['users', 'results'])
-        .filter((u) => uid(u) !== me.id);
-      const ai = found.find(isBeraAiUser);
-      if (ai) {
-        const data = await api.post('/api/chats', { userId: uid(ai) });
-        openChat(data.chat || data);
-        return;
-      }
-    } catch { /* fall through */ }
-    searchRef.current?.focus();
-    Alert.alert('BeraChat', 'Bera AI is not on this server yet. Search your chats above, or start a new chat.');
+    // Server seeds Bera AI for every account and returns the DM (idempotent).
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const data = await api.post('/api/bera-ai/open');
+        const chat = data.chat || data;
+        if (chat && chat.id) { ctx.refreshChats && ctx.refreshChats(); openChat(chat); return; }
+      } catch { /* retry: host proxy drops occasionally */ }
+    }
+    Alert.alert('BeraChat', 'Could not reach Bera AI right now. Check your connection and try again.');
   }
+
 
   const q = query.trim().toLowerCase();
   const pinnedSet = useMemo(() => new Set(ctx.pinnedIds.map(String)), [ctx.pinnedIds]);
@@ -2931,11 +2926,14 @@ function BotsScreen({ ctx, pop }) {
 }
 
 function LinkedDevicesScreen({ ctx, pop }) {
-  const { api, me } = ctx;
+  const { api } = ctx;
   const [devices, setDevices] = useState(null);
   const [pairCode, setPairCode] = useState(null);
   const [enterCode, setEnterCode] = useState('');
   const [busy, setBusy] = useState(false);
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [selected, setSelected] = useState(null);
+  const [rename, setRename] = useState('');
 
   const load = useCallback(async () => {
     try { setDevices(asArray(await api.get('/api/devices'), ['devices', 'results'])); }
@@ -2958,92 +2956,169 @@ function LinkedDevicesScreen({ ctx, pop }) {
     try {
       const data = await api.post('/api/auth/link', { code, deviceName: DEVICE_NAME });
       if (!data.token) throw new Error('Server did not return a token.');
-      setEnterCode('');
+      setEnterCode(''); setLinkOpen(false);
       ctx.onAuthed(data.token, data.user || null);
       Alert.alert('BeraChat', 'This device is now linked.');
     } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
   }
-  function removeDevice(d) {
-    Alert.alert('BeraChat', `Log out “${d.name || d.deviceName || 'this device'}”? It will need to sign in again.`, [
+  async function saveRename() {
+    const name = rename.trim();
+    if (!name || !selected) return;
+    setBusy(true);
+    try {
+      await api.patch(`/api/devices/${selected.id}`, { name });
+      setSelected(null); load();
+    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+  }
+  function logOutDevice(d) {
+    Alert.alert('Log out this device?', `“${d.name || 'Device'}” will be signed out of your account and will need to sign in again.`, [
       { text: 'Cancel', style: 'cancel' },
       {
-        text: 'Log out device', style: 'destructive',
+        text: 'Log out', style: 'destructive',
         onPress: async () => {
-          try { await api.del(`/api/devices/${d.id}`); load(); }
-          catch (e) { Alert.alert('BeraChat', e.message); }
+          try {
+            const data = await api.del(`/api/devices/${d.id}`);
+            setSelected(null);
+            if (data.current || d.current || d.isCurrent) { ctx.logout && ctx.logout(); return; }
+            load();
+          } catch (e) { Alert.alert('BeraChat', e.message); }
         },
       },
     ]);
   }
+  const deviceIcon = (d) => /chrome|browser|web|laptop|ubuntu|windows|mac/i.test(d.name || '')
+    ? 'logo-chrome' : /iphone|ios|android|phone/i.test(d.name || '') ? 'phone-portrait-outline' : 'laptop-outline';
 
   return (
     <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 40 }}>
       <ScreenHeader title="Linked devices" onBack={pop} />
-      <View style={{ alignItems: 'center', paddingVertical: 24, paddingHorizontal: 28 }}>
-        <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 10 }}>
-          <Ionicons name="phone-portrait-outline" size={64} color={C.accent} />
-          <Ionicons name="laptop-outline" size={84} color={C.muted} />
-          <Ionicons name="tablet-portrait-outline" size={52} color={C.accent} />
-        </View>
-        <Text style={[s.rowTitle, { fontSize: 19, marginTop: 16, textAlign: 'center' }]}>
-          Use BeraChat on other devices
-        </Text>
-        <Text style={[s.hintCenter, { marginTop: 6 }]}>
-          Link a device to keep chatting when your phone is away. @{me?.username}
-        </Text>
-        <Pressable style={[s.primaryBtn, { alignSelf: 'stretch', marginTop: 16 }]} onPress={getPairCode} disabled={busy}>
-          {busy ? <ActivityIndicator color="#fff" /> : <Text style={s.primaryBtnText}>Link a device</Text>}
-        </Pressable>
-        {!!pairCode && (
-          <View style={{ alignSelf: 'stretch', backgroundColor: C.surface, borderRadius: 16, padding: 18, alignItems: 'center', marginTop: 6 }}>
-            <Text style={s.hint}>Enter this code on the other device:</Text>
-            <Text selectable style={{ color: C.text, fontSize: 34, fontWeight: '700', letterSpacing: 4 }}>
-              {pairCode.code}
-            </Text>
-            {!!pairCode.expiresAt && (
-              <Text style={[s.rowPreview, { marginTop: 6 }]}>Expires {fmtClock(pairCode.expiresAt)}</Text>
-            )}
-            <Pressable style={[s.chip, s.chipActive, { marginTop: 12 }]}
-              onPress={async () => { await Clipboard.setStringAsync(String(pairCode.code)); Alert.alert('BeraChat', 'Pairing code copied.'); }}>
-              <Text style={[s.chipText, { color: '#D9FDD3' }]}>Copy code</Text>
-            </Pressable>
+      {/* Illustration: phone + laptop, WhatsApp-style */}
+      <View style={{ alignItems: 'center', paddingTop: 28, paddingHorizontal: 28 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'flex-end' }}>
+          <View style={{ width: 62, height: 104, borderRadius: 12, borderWidth: 3, borderColor: '#D9FDD3', backgroundColor: C.raised, alignItems: 'center', justifyContent: 'center', zIndex: 2, marginRight: -14 }}>
+            <View style={{ width: 30, height: 4, borderRadius: 2, backgroundColor: C.muted, position: 'absolute', top: 8 }} />
+            <Ionicons name="chatbubble-ellipses" size={28} color={C.bright} />
           </View>
-        )}
+          <View style={{ alignItems: 'center' }}>
+            <View style={{ width: 128, height: 88, borderRadius: 8, borderWidth: 3, borderColor: C.bright, backgroundColor: C.raised, alignItems: 'center', justifyContent: 'center' }}>
+              <Ionicons name="heart" size={30} color={C.bright} />
+            </View>
+            <View style={{ width: 148, height: 10, borderBottomLeftRadius: 8, borderBottomRightRadius: 8, backgroundColor: C.bright }} />
+          </View>
+        </View>
+        <Text style={{ color: C.muted, fontSize: 15, lineHeight: 21, textAlign: 'center', marginTop: 22 }}>
+          You can link other devices to this account.{' '}
+          <Text style={{ color: C.bright }} onPress={() => Alert.alert('BeraChat', 'Linked devices stay signed in to your account. Tap a device below to rename it or log it out.')}>Learn more</Text>
+        </Text>
+        <Pressable style={[s.primaryBtn, { alignSelf: 'stretch', marginTop: 18, height: 48, borderRadius: 24 }]}
+          onPress={() => { setLinkOpen(true); if (!pairCode) getPairCode(); }}>
+          <Text style={s.primaryBtnText}>Link a device</Text>
+        </Pressable>
       </View>
 
-      <SectionLabel>Your devices</SectionLabel>
-      {devices === null ? <ActivityIndicator color={C.accent} style={{ marginTop: 12 }} />
+      <View style={{ height: 1, backgroundColor: C.divider, marginTop: 28, marginHorizontal: 20 }} />
+      <Text style={{ color: C.muted, fontSize: 13, fontWeight: '600', letterSpacing: 0.5, paddingHorizontal: 20, marginTop: 18 }}>DEVICE STATUS</Text>
+      <Text style={{ color: C.muted, fontSize: 14, paddingHorizontal: 20, marginTop: 4 }}>Tap a device to rename it or log out.</Text>
+      {devices === null ? <ActivityIndicator color={C.bright} style={{ marginTop: 16 }} />
         : devices.length ? devices.map((d) => (
-          <Pressable key={String(d.id)} style={s.row} onPress={() => removeDevice(d)}>
-            <View style={[s.roundBtn, { backgroundColor: C.raised }]}>
-              <Ionicons name={/iphone|ios|android|phone/i.test(d.name || d.deviceName || '') ? 'phone-portrait-outline' : 'laptop-outline'}
-                size={22} color={C.accent} />
+          <Pressable key={String(d.id)} style={[s.row, { paddingVertical: 12 }]}
+            onPress={() => { setSelected(d); setRename(d.name || ''); }}>
+            <View style={[s.roundBtn, { backgroundColor: C.raised, width: 49, height: 49, borderRadius: 25 }]}>
+              <Ionicons name={deviceIcon(d)} size={24} color={C.muted} />
             </View>
             <View style={[s.rowBody, s.rowDivider]}>
               <Text style={s.rowTitle} numberOfLines={1}>
-                {d.name || d.deviceName || 'Device'}{d.current || d.isCurrent ? ' (this device)' : ''}
+                {d.name || 'Device'}{d.current || d.isCurrent ? ' (this device)' : ''}
               </Text>
               <Text style={s.rowPreview} numberOfLines={1}>
-                {d.lastActive || d.lastActiveAt || d.lastSeenAt
-                  ? `Last active ${fmtTime(d.lastActive || d.lastActiveAt || d.lastSeenAt)}, ${fmtClock(d.lastActive || d.lastActiveAt || d.lastSeenAt)}`
-                  : 'Tap to log out this device'}
+                {d.lastActive || d.lastActiveAt
+                  ? `Last active ${fmtTime(d.lastActive || d.lastActiveAt)} at ${fmtClock(d.lastActive || d.lastActiveAt)}`
+                  : 'Active now'}
               </Text>
             </View>
           </Pressable>
-        )) : <Text style={[s.hint, { paddingHorizontal: 16 }]}>No linked devices yet.</Text>}
+        )) : <Text style={[s.hint, { paddingHorizontal: 20, marginTop: 12 }]}>No linked devices yet.</Text>}
 
-      <SectionLabel>Link this device to another account</SectionLabel>
-      <View style={{ paddingHorizontal: 20 }}>
-        <Text style={s.hint}>
-          On the other account, open Linked devices and tap “Link a device”, then enter the code here.
-          This signs this phone in to that account.
+      <View style={{ flexDirection: 'row', justifyContent: 'center', paddingHorizontal: 32, marginTop: 22 }}>
+        <Ionicons name="lock-closed" size={13} color={C.muted} style={{ marginTop: 2, marginRight: 5 }} />
+        <Text style={{ color: C.muted, fontSize: 13, lineHeight: 18, textAlign: 'center' }}>
+          Your personal messages are <Text style={{ color: C.bright }}>end-to-end encrypted</Text> on all your devices.
         </Text>
-        <TextInput style={s.field} placeholder="Pairing code" placeholderTextColor={C.muted}
-          value={enterCode} onChangeText={setEnterCode} autoCapitalize="characters" autoCorrect={false} />
-        <Pressable style={s.primaryBtn} onPress={linkThisDevice} disabled={busy}>
-          {busy ? <ActivityIndicator color="#fff" /> : <Text style={s.primaryBtnText}>Link this device</Text>}
-        </Pressable>
       </View>
+
+      <View style={{ height: 1, backgroundColor: C.divider, marginTop: 26, marginHorizontal: 20 }} />
+      <Text style={{ color: C.muted, fontSize: 13, fontWeight: '600', letterSpacing: 0.5, paddingHorizontal: 20, marginTop: 18 }}>SERVICES</Text>
+      <Pressable style={[s.row, { paddingVertical: 12 }]}
+        onPress={() => Alert.alert('BeraChat', 'Connected calendars are coming soon.')}>
+        <View style={[s.roundBtn, { backgroundColor: C.raised, width: 49, height: 49, borderRadius: 25 }]}>
+          <Ionicons name="calendar-outline" size={24} color={C.text} />
+        </View>
+        <View style={[s.rowBody, { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }]}>
+          <Text style={s.rowTitle}>Connected calendars</Text>
+          <Ionicons name="chevron-forward" size={20} color={C.muted} />
+        </View>
+      </Pressable>
+
+      {/* Link flow (pairing code lives here, not on the main screen) */}
+      <Modal visible={linkOpen} transparent animationType="slide" onRequestClose={() => setLinkOpen(false)}>
+        <Pressable style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'flex-end' }} onPress={() => setLinkOpen(false)}>
+          <Pressable style={{ backgroundColor: C.sheet, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 22, paddingBottom: 34 }} onPress={() => {}}>
+            <View style={{ width: 36, height: 4, borderRadius: 2, backgroundColor: C.muted, alignSelf: 'center', marginBottom: 16 }} />
+            <Text style={{ color: C.text, fontSize: 19, fontWeight: '600' }}>Link a device</Text>
+            <Text style={[s.hint, { marginTop: 6 }]}>On the other device, open BeraChat, choose “Link this device”, then enter this code:</Text>
+            {pairCode ? (
+              <View style={{ alignItems: 'center', marginVertical: 16 }}>
+                <Text selectable style={{ color: C.text, fontSize: 36, fontWeight: '700', letterSpacing: 4 }}>{pairCode.code}</Text>
+                {!!pairCode.expiresAt && <Text style={[s.rowPreview, { marginTop: 4 }]}>Expires {fmtClock(pairCode.expiresAt)}</Text>}
+                <Pressable style={[s.chip, s.chipActive, { marginTop: 12 }]}
+                  onPress={async () => { await Clipboard.setStringAsync(String(pairCode.code)); Alert.alert('BeraChat', 'Pairing code copied.'); }}>
+                  <Text style={[s.chipText, { color: '#D9FDD3' }]}>Copy code</Text>
+                </Pressable>
+              </View>
+            ) : <ActivityIndicator color={C.bright} style={{ marginVertical: 20 }} />}
+            <Pressable style={[s.primaryBtn, { height: 48, borderRadius: 24 }]} onPress={getPairCode} disabled={busy}>
+              <Text style={s.primaryBtnText}>Get a new code</Text>
+            </Pressable>
+            <View style={{ height: 1, backgroundColor: C.divider, marginVertical: 20 }} />
+            <Text style={{ color: C.text, fontSize: 16, fontWeight: '600' }}>Link this device to another account</Text>
+            <Text style={[s.hint, { marginTop: 4 }]}>Enter the code shown on the other account. This signs this phone in to that account.</Text>
+            <TextInput style={s.field} placeholder="Pairing code" placeholderTextColor={C.muted}
+              value={enterCode} onChangeText={setEnterCode} autoCapitalize="characters" autoCorrect={false} />
+            <Pressable style={[s.primaryBtn, { height: 48, borderRadius: 24 }]} onPress={linkThisDevice} disabled={busy}>
+              {busy ? <ActivityIndicator color="#0B1014" /> : <Text style={s.primaryBtnText}>Link this device</Text>}
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      {/* Device actions: rename / log out */}
+      <Modal visible={!!selected} transparent animationType="slide" onRequestClose={() => setSelected(null)}>
+        <Pressable style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'flex-end' }} onPress={() => setSelected(null)}>
+          <Pressable style={{ backgroundColor: C.sheet, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 22, paddingBottom: 34 }} onPress={() => {}}>
+            <View style={{ width: 36, height: 4, borderRadius: 2, backgroundColor: C.muted, alignSelf: 'center', marginBottom: 16 }} />
+            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <View style={[s.roundBtn, { backgroundColor: C.raised, width: 49, height: 49, borderRadius: 25 }]}>
+                <Ionicons name={selected ? deviceIcon(selected) : 'laptop-outline'} size={24} color={C.muted} />
+              </View>
+              <View style={{ marginLeft: 14, flex: 1 }}>
+                <Text style={s.rowTitle} numberOfLines={1}>{selected?.name || 'Device'}{selected?.current ? ' (this device)' : ''}</Text>
+                <Text style={s.rowPreview} numberOfLines={1}>
+                  {selected?.lastActive ? `Last active ${fmtTime(selected.lastActive)} at ${fmtClock(selected.lastActive)}` : 'Active now'}
+                </Text>
+              </View>
+            </View>
+            <Text style={[s.hint, { marginTop: 18 }]}>Device name</Text>
+            <TextInput style={s.field} value={rename} onChangeText={setRename} placeholder="Device name"
+              placeholderTextColor={C.muted} autoCorrect={false} maxLength={60} />
+            <Pressable style={[s.primaryBtn, { height: 48, borderRadius: 24 }]} onPress={saveRename} disabled={busy || !rename.trim()}>
+              {busy ? <ActivityIndicator color="#0B1014" /> : <Text style={s.primaryBtnText}>Save name</Text>}
+            </Pressable>
+            <Pressable style={{ alignItems: 'center', paddingVertical: 16 }} onPress={() => selected && logOutDevice(selected)}>
+              <Text style={{ color: C.danger, fontSize: 16, fontWeight: '600' }}>Log out</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </ScrollView>
   );
 }

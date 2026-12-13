@@ -690,6 +690,14 @@ async function main() {
     check('revoked device token rejected 401', tabletMe2.status === 401);
     const devices3 = await api('GET', '/api/devices', { token: aTok });
     check('revoked device no longer listed', !devices3.json.devices.some((d) => d.id === tablet.id));
+    // v1.4.2: rename device + Bera AI open endpoint (idempotent seed)
+    const myDevice = devices3.json.devices[0];
+    const renamed = await api('PATCH', `/api/devices/${myDevice.id}`, { token: aTok, body: { name: 'Bera Galaxy A06' } });
+    check('rename device', renamed.status === 200 && renamed.json.device.name === 'Bera Galaxy A06', JSON.stringify(renamed.json));
+    const aiOpen = await api('POST', '/api/bera-ai/open', { token: aTok, body: {} });
+    check('bera-ai/open returns AI DM', aiOpen.status === 200 && aiOpen.json.chat.peer.username === 'beraai', JSON.stringify(aiOpen.json));
+    const aiOpen2 = await api('POST', '/api/bera-ai/open', { token: aTok, body: {} });
+    check('bera-ai/open idempotent (same DM)', aiOpen2.json.chat.id === aiOpen.json.chat.id);
     // Legacy token (no sid) still valid — hand-signed with the test secret.
     const legacyHeader = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
     const legacyPayload = Buffer.from(JSON.stringify({
