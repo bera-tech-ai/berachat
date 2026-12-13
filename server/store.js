@@ -91,6 +91,7 @@ class MemoryStore {
     return { ...user };
   }
   async getUserById(id) { const u = this.users.get(id); return u ? { ...u } : null; }
+  async getUsersByIds(ids) { const m = new Map(); for (const id of ids) { const u = this.users.get(id); if (u) m.set(id, { ...u }); } return m; }
   async getUserByUsername(username) {
     for (const u of this.users.values()) if (u.username === username) return { ...u };
     return null;
@@ -823,6 +824,12 @@ class PgStore {
   async getUserById(id) {
     const { rows } = await this.q('SELECT * FROM berachat.users WHERE id=$1', [id]);
     return mapUser(rows[0]) || null;
+  }
+  async getUsersByIds(ids) {
+    const uniq = [...new Set(ids.filter(Boolean))];
+    if (!uniq.length) return new Map();
+    const { rows } = await this.q('SELECT * FROM berachat.users WHERE id = ANY($1::uuid[])', [uniq]);
+    return new Map(rows.map((r) => { const u = mapUser(r); return [u.id, u]; }));
   }
   async getUserByUsername(username) {
     const { rows } = await this.q('SELECT * FROM berachat.users WHERE username=$1', [username]);

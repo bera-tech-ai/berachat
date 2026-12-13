@@ -27,6 +27,11 @@ jobs:
         run: pnpm install --no-frozen-lockfile
       - name: Generate Android project
         run: npx expo prebuild --platform android --no-install --clean
+      - name: Enable R8 minify + resource shrink (smaller, faster APK)
+        working-directory: app/android
+        run: |
+          printf '\nandroid.enableMinifyInReleaseBuilds=true\nandroid.enableShrinkResourcesInReleaseBuilds=true\nandroid.enablePngCrunchInReleaseBuilds=true\nhermesEnabled=true\n' >> gradle.properties
+          tail -6 gradle.properties
       - name: Build arm64 release APK
         working-directory: app/android
         run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a

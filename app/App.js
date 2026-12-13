@@ -28,18 +28,20 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 
 /* ---------------- palette (dark green) ---------------- */
 const DARK = {
-  bg: '#0B141A', surface: '#111B21', header: '#111B21', raised: '#1F2C34',
-  input: '#1F2C34', accent: '#00A884', accentDim: '#008069', out: '#005C4B',
-  inc: '#1F2C34', text: '#E9EDEF', muted: '#8696A0', divider: 'rgba(134,150,160,0.15)',
+  bg: '#0B1014', surface: '#13181C', header: '#0B1014', raised: '#1F272A',
+  input: '#1F272A', accent: '#00A884', accentDim: '#008069', out: '#005C4B',
+  inc: '#1F272A', text: '#E9EDEF', muted: '#8696A0', divider: 'rgba(134,150,160,0.15)',
   blue: '#53BDEB', danger: '#F15C6D', tick: 'rgba(233,237,239,0.6)',
-  chip: '#1F2C34', chipActive: '#0A332C', pillNav: '#1F2C34', wallpaper: '#0B141A',
+  chip: 'transparent', chipActive: '#103629', pillNav: '#103629', wallpaper: '#0B1014',
+  bright: '#21C063', searchFill: '#23282C', sheet: '#1C2A33',
 };
 const LIGHT = {
   bg: '#FFFFFF', surface: '#F0F2F5', header: '#F0F2F5', raised: '#F0F2F5',
   input: '#F0F2F5', accent: '#00A884', accentDim: '#008069', out: '#D9FDD3',
   inc: '#FFFFFF', text: '#111B21', muted: '#667781', divider: 'rgba(17,27,33,0.12)',
   blue: '#53BDEB', danger: '#EA0038', tick: 'rgba(17,27,33,0.55)',
-  chip: '#F0F2F5', chipActive: '#D9FDD3', pillNav: '#D9FDD3', wallpaper: '#ECE5DD',
+  chip: 'transparent', chipActive: '#D9FDD3', pillNav: '#D9FDD3', wallpaper: '#ECE5DD',
+  bright: '#21C063', searchFill: '#F0F2F5', sheet: '#FFFFFF',
 };
 const C = { ...DARK };
 const CHAT_THEMES = [
@@ -67,7 +69,7 @@ function applyPrefs() {
   if (typeof makeStyles === 'function') s = makeStyles();
 }
 const DEVICE_NAME = Platform.OS === 'ios' ? 'iPhone' : Platform.OS === 'android' ? 'Android phone' : 'BeraChat device';
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-417bb0b41e6a14';
 const LEGACY_SERVERS = ['https://berachat-beratech.manus.space', 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b'];
 const REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
@@ -220,7 +222,7 @@ function CachedImage({ source, style, resizeMode }) {
   );
 }
 
-function Avatar({ name, size = 49, uri, icon }) {
+const Avatar = React.memo(function Avatar({ name, size = 49, uri, icon }) {
   if (uri) return <CachedImage source={{ uri }} style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: C.raised }} />;
   const label = (name || '?').trim();
   const initials = label.split(/\s+/).slice(0, 2).map((w) => w[0]?.toUpperCase()).join('') || '?';
@@ -231,7 +233,7 @@ function Avatar({ name, size = 49, uri, icon }) {
         : <Text style={{ color: '#fff', fontWeight: '600', fontSize: size * 0.36 }}>{initials}</Text>}
     </View>
   );
-}
+});
 
 /* Segmented status ring: green = unviewed, grey = viewed. Gaps are punched
    with background-coloured dots at each segment boundary. */
@@ -363,10 +365,9 @@ function Fab({ icon, lib, onPress, secondary }) {
   );
 }
 
-function Ticks({ status, size = 12 }) {
-  if (status === 'read') return <Text style={{ color: C.blue, fontSize: size, fontWeight: '700', letterSpacing: -2 }}>✓✓</Text>;
-  if (status === 'delivered') return <Text style={{ color: C.tick, fontSize: size, fontWeight: '700', letterSpacing: -2 }}>✓✓</Text>;
-  return <Text style={{ color: C.tick, fontSize: size, fontWeight: '700' }}>✓</Text>;
+function Ticks({ status, size = 16 }) {
+  const color = status === 'read' ? C.blue : C.tick;
+  return <Ionicons name={status === 'sent' ? 'checkmark' : 'checkmark-done'} size={size} color={color} />;
 }
 
 function useUserSearch(api) {
@@ -385,7 +386,7 @@ function useUserSearch(api) {
   return { q, setQ, results, busy };
 }
 
-function UserRow({ user, api, selected, onPress, subtitle, right }) {
+const UserRow = React.memo(function UserRow({ user, api, selected, onPress, subtitle, right }) {
   const name = user.name || user.username;
   return (
     <Pressable style={s.row} onPress={onPress} android_ripple={{ color: 'rgba(233,237,239,0.06)' }}>
@@ -402,7 +403,7 @@ function UserRow({ user, api, selected, onPress, subtitle, right }) {
       )}
     </Pressable>
   );
-}
+});
 
 /* ---------------- Auth ---------------- */
 function AuthScreen({ server, setServer, onAuthed, onCancel }) {
@@ -465,7 +466,7 @@ function AuthScreen({ server, setServer, onAuthed, onCancel }) {
 }
 
 /* ---------------- Chat list ---------------- */
-function ChatRow({ chat, ctx, onPress, onLongPress }) {
+const ChatRow = React.memo(function ChatRow({ chat, ctx, onPress, onLongPress }) {
   const { me, api, typingChats, pinnedIds } = ctx;
   const title = chatTitle(chat, me);
   const unread = chat.unreadCount || 0;
@@ -486,14 +487,14 @@ function ChatRow({ chat, ctx, onPress, onLongPress }) {
       <View style={[s.rowBody, s.rowDivider]}>
         <View style={s.rowTop}>
           <Text style={s.rowTitle} numberOfLines={1}>{title}</Text>
-          <Text style={[s.rowTime, unread > 0 && { color: C.accent, fontWeight: '600' }]}>
+          <Text style={[s.rowTime, unread > 0 && { color: C.bright, fontWeight: '600' }]}>
             {fmtTime(last?.createdAt || chat.updatedAt || chat.createdAt)}
           </Text>
         </View>
         <View style={[s.rowTop, { marginTop: 2 }]}>
           <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, gap: 4 }}>
             {mine && last && !last.deleted && <Ticks status={last.status || 'delivered'} />}
-            <Text style={[s.rowPreview, typing && { color: C.accent }, unread > 0 && { color: C.text }]} numberOfLines={1}>
+            <Text style={[s.rowPreview, typing && { color: C.bright }, unread > 0 && { color: C.text }]} numberOfLines={1}>
               {typing ? 'typing…' : senderPrefix + (last ? msgPreview(last, me) : chat.description || '')}
             </Text>
           </View>
@@ -507,8 +508,7 @@ function ChatRow({ chat, ctx, onPress, onLongPress }) {
       </View>
     </Pressable>
   );
-}
-
+});
 const CHAT_FILTERS = [['all', 'All'], ['unread', 'Unread'], ['favourites', 'Favourites'], ['groups', 'Groups']];
 
 function ChatsTab({ ctx }) {
@@ -525,7 +525,7 @@ function ChatsTab({ ctx }) {
     api.get('/api/lists')
       .then((d) => setLists(asArray(d, ['lists', 'results']).filter((l) => !l.system && l.id !== 'favourites')))
       .catch(() => setLists([]));
-  }, [api, chats.length]);
+  }, [api]);
 
   // Message search: try the search endpoints, stay silent if not built yet.
   useEffect(() => {
@@ -565,12 +565,13 @@ function ChatsTab({ ctx }) {
   }
 
   const q = query.trim().toLowerCase();
+  const pinnedSet = useMemo(() => new Set(ctx.pinnedIds.map(String)), [ctx.pinnedIds]);
   const archived = chats.filter((c) => c.archived);
   const activeList = lists.find((l) => `list:${l.id}` === filter);
   const listChatIds = activeList
     ? (activeList.chatIds || activeList.memberIds || (activeList.chats || []).map((c) => c.id ?? c)).map(String)
     : null;
-  const list = chats
+  const list = useMemo(() => chats
     .filter((c) => !c.archived)
     .filter((c) => filter === 'all' ? true
       : filter === 'unread' ? (c.unreadCount || 0) > 0
@@ -582,10 +583,10 @@ function ChatsTab({ ctx }) {
       || (c.lastMessage?.body || '').toLowerCase().includes(q))
     .slice()
     .sort((a, b) => {
-      const pa = a.pinned || ctx.pinnedIds.includes(String(a.id)) ? 1 : 0;
-      const pb = b.pinned || ctx.pinnedIds.includes(String(b.id)) ? 1 : 0;
+      const pa = a.pinned || pinnedSet.has(String(a.id)) ? 1 : 0;
+      const pb = b.pinned || pinnedSet.has(String(b.id)) ? 1 : 0;
       return pb - pa;
-    });
+    }), [chats, filter, q, me, pinnedSet, lists]);
 
   const chips = [...CHAT_FILTERS, ...lists.map((l) => [`list:${l.id}`, l.name || 'List'])];
 
@@ -613,13 +614,17 @@ function ChatsTab({ ctx }) {
       </View>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}
         contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 8, gap: 8 }}>
-        {chips.map(([key, label]) => (
+        {chips.map(([key, label]) => {
+          const count = key === 'unread' ? chats.filter((c) => !c.archived && (c.unreadCount || 0) > 0).length
+            : key === 'groups' ? chats.filter((c) => !c.archived && c.type === 'group').length : 0;
+          return (
           <Pressable key={key} onPress={() => setFilter(key)}
             style={[s.chip, filter === key && s.chipActive]}>
-            <Text style={[s.chipText, filter === key && { color: '#D9FDD3' }]}>{label}</Text>
+            <Text style={[s.chipText, filter === key && { color: '#D9FDD3' }]}>{label}{count ? ` ${count}` : ''}</Text>
           </Pressable>
-        ))}
-        <Pressable onPress={() => push({ name: 'lists' })} style={s.chip}>
+          );
+        })}
+        <Pressable onPress={() => push({ name: 'lists' })} style={[s.chip, { width: 32, paddingHorizontal: 0 }]}>
           <Ionicons name="add" size={18} color={C.muted} />
         </Pressable>
       </ScrollView>
@@ -638,7 +643,7 @@ function ChatsTab({ ctx }) {
             <View style={[s.rowBody, s.rowDivider]}>
               <View style={s.rowTop}>
                 <Text style={s.rowTitle}>Archived</Text>
-                <Text style={[s.rowTime, { color: C.accent, fontWeight: '700' }]}>{archived.length}</Text>
+                <Text style={s.rowTime}>{archived.length}</Text>
               </View>
             </View>
           </Pressable>
@@ -679,11 +684,12 @@ function ChatsTab({ ctx }) {
       <MenuModal visible={menu} onClose={() => setMenu(false)} items={[
         { label: 'New group', onPress: () => push({ name: 'newGroup' }) },
         { label: 'New community', onPress: () => push({ name: 'newCommunity' }) },
-        { label: 'Broadcasts', onPress: () => push({ name: 'broadcasts' }) },
+        { label: 'Broadcast lists', onPress: () => push({ name: 'broadcasts' }) },
         { label: 'Linked devices', onPress: () => push({ name: 'linkedDevices' }) },
         { label: 'Starred', onPress: () => push({ name: 'starred' }) },
         { label: 'Read all', onPress: () => ctx.readAllChats() },
-        { label: 'Settings', onPress: () => setTab('you') },
+        { label: 'Events', onPress: () => push({ name: 'events' }) },
+        { label: 'Settings', onPress: () => push({ name: 'you' }) },
       ]} />
       <Modal visible={!!rowMenu} transparent animationType="fade" onRequestClose={() => setRowMenu(null)}>
         <Pressable style={s.modalBg} onPress={() => setRowMenu(null)}>
@@ -757,7 +763,6 @@ function BottomNav({ ctx }) {
     { key: 'updates', label: 'Updates', icon: 'disc', outline: 'disc-outline', badge: statusUnread, dot: statusUnread > 0 },
     { key: 'communities', label: 'Communities', icon: 'people', outline: 'people-outline' },
     { key: 'calls', label: 'Calls', icon: 'call', outline: 'call-outline' },
-    { key: 'you', label: 'You', avatar: true },
   ];
   return (
     <View style={s.bottomNav}>
@@ -772,11 +777,13 @@ function BottomNav({ ctx }) {
               ) : (
                 <Ionicons name={active ? t.icon : t.outline} size={24} color={C.text} />
               )}
-              {!!t.badge && (
+              {!!t.badge && (t.dot ? (
+                <View style={[s.navBadge, { minWidth: 10, width: 10, height: 10, borderRadius: 5, paddingHorizontal: 0 }]} />
+              ) : (
                 <View style={s.navBadge}>
                   <Text style={s.navBadgeText}>{t.badge > 99 ? '99+' : t.badge}</Text>
                 </View>
-              )}
+              ))}
             </View>
             <Text style={[s.navLabel, active && { fontWeight: '600' }]}>{t.label}</Text>
           </Pressable>
@@ -1128,7 +1135,7 @@ function UpdatesTab({ ctx }) {
   const viewed = groups.filter((g) => g.viewed);
   const channels = chats.filter((c) => c.type === 'channel');
 
-  useEffect(() => { refreshStatus(); }, [refreshStatus]);
+  useEffect(() => { const t = setTimeout(refreshStatus, 2500); return () => clearTimeout(t); }, [token]); // deferred: chats first
 
   const statusRow = (g) => (
     <Pressable key={String(uid(g.user))} style={s.row}
@@ -1503,8 +1510,8 @@ function CommunityDetailScreen({ ctx, pop, community: initial }) {
         {isMember && (
           <>
             <Pressable style={s.row} onPress={() => setAdding(adding === 'create' ? null : 'create')}>
-              <View style={[s.roundBtn, { backgroundColor: C.accent }]}>
-                <Ionicons name="add" size={24} color="#0B141A" />
+              <View style={[s.roundBtn, { backgroundColor: '#0B1014' }]}>
+                <Ionicons name="add" size={24} color="#fff" />
               </View>
               <View style={[s.rowBody, s.rowDivider]}>
                 <Text style={s.rowTitle}>Create a group</Text>
@@ -1849,13 +1856,30 @@ function YouTab({ ctx }) {
 
   return (
     <View style={{ flex: 1 }}>
-      <MainHeader title="Settings" onMenu={() => setMenu(true)} />
+      <View style={s.mainHeader}>
+        <Pressable onPress={() => ctx.pop()} hitSlop={10} style={{ marginRight: 8 }}>
+          <Ionicons name="arrow-back" size={24} color={C.text} />
+        </Pressable>
+        <Text style={[s.mainTitle, { flex: 1 }]} numberOfLines={1}>{me?.name || me?.username}</Text>
+        <IconBtn name="search" onPress={() => push({ name: 'newChat' })} />
+        <IconBtn name="qr-code-outline" onPress={() => push({ name: 'qr' })} />
+        <IconBtn name="pencil" onPress={() => push({ name: 'editProfile' })} />
+      </View>
       <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
         <View style={{ alignItems: 'center', paddingTop: 14, paddingHorizontal: 20 }}>
+          <Pressable onPress={() => { setStatusText(me?.statusText || ''); setEditingStatus(true); }}
+            style={{
+              marginBottom: 10, backgroundColor: C.searchFill, borderRadius: 18,
+              paddingHorizontal: 16, paddingVertical: 10, maxWidth: '92%',
+            }}>
+            <Text style={{ color: me?.statusText ? C.text : C.muted, fontSize: 15, textAlign: 'center' }} numberOfLines={2}>
+              {me?.statusText || 'Add a status…'}
+            </Text>
+          </Pressable>
           <Pressable onPress={() => push({ name: 'editProfile' })}>
-            <Avatar name={me?.name || me?.username} size={96} uri={api.abs(userAvatar(me))} />
-            <View style={[s.plusBadge, { width: 34, height: 34, borderRadius: 17, right: 0, bottom: 0 }]}>
-              <Ionicons name="camera" size={17} color="#fff" />
+            <Avatar name={me?.name || me?.username} size={160} uri={api.abs(userAvatar(me))} />
+            <View style={[s.plusBadge, { width: 47, height: 47, borderRadius: 23.5, right: 4, bottom: 4 }]}>
+              <Ionicons name="camera" size={22} color="#0B1014" />
             </View>
           </Pressable>
           <Pressable style={{ flexDirection: 'row', alignItems: 'center', marginTop: 12, gap: 2 }}
@@ -1868,27 +1892,6 @@ function YouTab({ ctx }) {
           <Text style={[s.rowPreview, { fontSize: 15, marginTop: 2 }]} numberOfLines={1}>
             @{me?.username}{me?.phone ? ` · ${me.phone}` : ''}
           </Text>
-          <Pressable onPress={() => { setStatusText(me?.statusText || ''); setEditingStatus(true); }}
-            style={{
-              marginTop: 14, backgroundColor: C.raised, borderRadius: 18,
-              paddingHorizontal: 16, paddingVertical: 10, maxWidth: '92%',
-            }}>
-            <Text style={{ color: me?.statusText ? C.text : C.muted, fontSize: 15, textAlign: 'center' }} numberOfLines={2}>
-              {me?.statusText || 'Add a status…'}
-            </Text>
-          </Pressable>
-          <View style={{ flexDirection: 'row', gap: 12, marginTop: 16 }}>
-            <Pressable style={[s.chip, s.chipActive, { height: 38, paddingHorizontal: 18 }]}
-              onPress={() => push({ name: 'qr' })}>
-              <Ionicons name="qr-code-outline" size={18} color="#D9FDD3" />
-              <Text style={[s.chipText, { color: '#D9FDD3', marginLeft: 6 }]}>My QR code</Text>
-            </Pressable>
-            <Pressable style={[s.chip, { height: 38, paddingHorizontal: 18 }]}
-              onPress={() => push({ name: 'scanQr' })}>
-              <Ionicons name="scan-outline" size={18} color={C.text} />
-              <Text style={[s.chipText, { color: C.text, marginLeft: 6 }]}>Scan code</Text>
-            </Pressable>
-          </View>
         </View>
         <View style={{ height: 1, backgroundColor: C.divider, marginVertical: 14 }} />
         {rows.map(([icon, title, subtitle, screen]) => (
@@ -1912,8 +1915,8 @@ function YouTab({ ctx }) {
       <Modal visible={switcher} transparent animationType="slide" onRequestClose={() => setSwitcher(false)}>
         <Pressable style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' }}
           onPress={() => setSwitcher(false)}>
-          <Pressable style={{ backgroundColor: C.surface, borderTopLeftRadius: 20, borderTopRightRadius: 20, paddingBottom: 28, paddingTop: 10 }}>
-            <View style={{ alignSelf: 'center', width: 40, height: 4, borderRadius: 2, backgroundColor: C.muted, marginBottom: 12 }} />
+          <Pressable style={{ backgroundColor: C.sheet, borderTopLeftRadius: 24, borderTopRightRadius: 24, paddingBottom: 28, paddingTop: 10 }}>
+            <View style={{ alignSelf: 'center', width: 32, height: 4, borderRadius: 2, backgroundColor: C.muted, marginBottom: 12 }} />
             {(ctx.accounts || []).map((acc) => {
               const current = String(acc.user?.id) === String(me?.id) && acc.server === ctx.server;
               return (
@@ -1925,7 +1928,7 @@ function YouTab({ ctx }) {
                     <Text style={s.rowTitle} numberOfLines={1}>{acc.user?.name || acc.user?.username}</Text>
                     <Text style={s.rowPreview} numberOfLines={1}>@{acc.user?.username}{acc.user?.phone ? ` · ${acc.user.phone}` : ''}</Text>
                   </View>
-                  {current && <Ionicons name="checkmark-circle" size={26} color={C.accent} />}
+                  {current && <View style={{ width: 24, height: 24, borderRadius: 12, backgroundColor: C.bright, alignItems: 'center', justifyContent: 'center' }}><Ionicons name="checkmark" size={16} color="#0B1014" /></View>}
                 </Pressable>
               );
             })}
@@ -1934,7 +1937,7 @@ function YouTab({ ctx }) {
                 <Ionicons name="add" size={24} color="#0B141A" />
               </View>
               <View style={[s.rowBody, s.rowDivider]}>
-                <Text style={s.rowTitle}>Add account</Text>
+                <Text style={s.rowTitle}>Add BeraChat account</Text>
                 <Text style={s.rowPreview}>Log in or register another account</Text>
               </View>
             </Pressable>
@@ -2995,19 +2998,27 @@ function QrScreen({ ctx, pop }) {
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 40 }}>
       <ScreenHeader title="My QR code" onBack={pop}
         right={<IconBtn name="scan-outline" onPress={() => push({ name: 'scanQr' })} />} />
-      <View style={{ alignItems: 'center', paddingTop: 28, paddingHorizontal: 24 }}>
-        <View style={{ backgroundColor: C.accent, borderRadius: 24, padding: 22, alignItems: 'center', width: '100%', maxWidth: 340 }}>
-          <Avatar name={me?.name || me?.username} size={72} uri={api.abs(userAvatar(me))} />
-          <Text style={{ color: '#0B141A', fontSize: 21, fontWeight: '700', marginTop: 12 }} numberOfLines={1}>
+      <View style={{ flexDirection: 'row', marginHorizontal: 16, marginTop: 12, height: 40, borderRadius: 20, borderWidth: 1, borderColor: 'rgba(134,150,160,0.35)', overflow: 'hidden' }}>
+        <View style={{ flex: 1, backgroundColor: '#3E474E', alignItems: 'center', justifyContent: 'center' }}>
+          <Text style={{ color: C.text, fontSize: 15 }}>My code</Text>
+        </View>
+        <Pressable style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }} onPress={() => push({ name: 'scanQr' })}>
+          <Text style={{ color: C.text, fontSize: 15 }}>Scan code</Text>
+        </Pressable>
+      </View>
+      <View style={{ alignItems: 'center', paddingTop: 8, paddingHorizontal: 24 }}>
+        <View style={{ backgroundColor: C.surface, borderRadius: 16, padding: 20, alignItems: 'center', width: '100%', maxWidth: 288, marginTop: 28 }}>
+          <Avatar name={me?.name || me?.username} size={56} uri={api.abs(userAvatar(me))} />
+          <Text style={{ color: C.text, fontSize: 17, fontWeight: '600', marginTop: 12 }} numberOfLines={1}>
             {me?.name || me?.username}
           </Text>
-          <Text style={{ color: 'rgba(11,20,26,0.75)', fontSize: 14 }} numberOfLines={1}>
+          <Text style={{ color: C.muted, fontSize: 14 }} numberOfLines={1}>
             @{me?.username}{me?.phone ? ` · ${me.phone}` : ''}
           </Text>
-          <View style={{ backgroundColor: '#fff', borderRadius: 16, padding: 16, marginTop: 18 }}>
-            <QRCode value={value} size={208} color="#111B21" backgroundColor="#fff" />
+          <View style={{ backgroundColor: '#fff', borderRadius: 12, padding: 14, marginTop: 18 }}>
+            <QRCode value={value} size={172} color="#111B21" backgroundColor="#fff" />
           </View>
-          <Text style={{ color: 'rgba(11,20,26,0.75)', fontSize: 13, marginTop: 14, textAlign: 'center' }}>
+          <Text style={{ color: C.bright, fontSize: 15, marginTop: 14, textAlign: 'center' }}>
             Scan this code with BeraChat to start chatting with me.
           </Text>
         </View>
@@ -3519,7 +3530,7 @@ function VoiceNote({ uri, mine, avatarUri, name }) {
   );
 }
 
-function Bubble({ msg, chat, ctx, replyMsg, groupedPrev, onLongPress, onReply, tickStatus }) {
+const Bubble = React.memo(function Bubble({ msg, chat, ctx, replyMsg, groupedPrev, onLongPress, onReply, tickStatus }) {
   const { me, api } = ctx;
   const fontScale = ctx.prefs?.fontScale || 1;
   const msgTextStyle = [s.msgText, { fontSize: 16 * fontScale, lineHeight: 21 * fontScale }];
@@ -3547,7 +3558,7 @@ function Bubble({ msg, chat, ctx, replyMsg, groupedPrev, onLongPress, onReply, t
   return (
     <View style={[s.bubbleWrap, mine ? { alignItems: 'flex-end' } : { alignItems: 'flex-start' },
       { marginTop: groupedPrev ? 2 : 10 }]}>
-      <Animated.View style={{ transform: [{ translateX: tx }], maxWidth: '80%' }} {...pan.panHandlers}>
+      <Animated.View style={{ transform: [{ translateX: tx }], maxWidth: '88%' }} {...pan.panHandlers}>
         <View style={{
           position: 'absolute', left: -38, top: '50%', marginTop: -14, width: 28, height: 28, borderRadius: 14,
           backgroundColor: C.raised, alignItems: 'center', justifyContent: 'center',
@@ -3617,10 +3628,9 @@ function Bubble({ msg, chat, ctx, replyMsg, groupedPrev, onLongPress, onReply, t
       )}
     </View>
   );
-}
-
+});
 function ConversationScreen({ ctx, pop, chat: initialChat }) {
-  const { api, me, wsEvent, typingUsers, presence, sendTyping, push } = ctx;
+  const { api, me, subscribeWs, typingUsers, presence, sendTyping, push } = ctx;
   const [chat, setChat] = useState(initialChat);
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -3756,10 +3766,8 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
     return () => clearInterval(t);
   }, [recording]);
 
-  // Live events for this chat
-  useEffect(() => {
-    if (!wsEvent) return;
-    const ev = wsEvent.event;
+  // Live events for this chat (subscription, no root re-render)
+  useEffect(() => subscribeWs((ev) => {
     const m = ev.message || ev;
     const forThis = String(ev.chatId ?? m.chatId ?? chat.id) === String(chat.id);
     if (!forThis) return;
@@ -3782,7 +3790,7 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
     } else if (ev.type === 'ticks') {
       if (ev.status === 'read') setReadAt(new Date().toISOString());
     }
-  }, [wsEvent, chat.id, me.id, markRead]);
+  }), [subscribeWs, chat.id, me.id, markRead]);
 
   const tickStatus = useCallback((msg) => {
     if (msg.status) return msg.status;
@@ -4109,8 +4117,8 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
                   ? (recentEmojis.length ? recentEmojis : EMOJIS.slice(0, 24))
                   : EMOJI_CATS[emojiCat][2]).map((e, i) => (
                   <Pressable key={`${e}-${i}`} onPress={() => pickEmoji(e)}
-                    style={{ width: '12.5%', alignItems: 'center', paddingVertical: 7 }}>
-                    <Text style={{ fontSize: 26 }}>{e}</Text>
+                    style={{ width: '10%', alignItems: 'center', paddingVertical: 7 }}>
+                    <Text style={{ fontSize: 28 }}>{e}</Text>
                   </Pressable>
                 ))}
               </ScrollView>
@@ -4417,7 +4425,8 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [tab, setTab] = useState('chats');
   const [stack, setStack] = useState([]);
-  const [wsEvent, setWsEvent] = useState(null);
+  const wsListeners = useRef(new Set());
+  const subscribeWs = useCallback((fn) => { wsListeners.current.add(fn); return () => wsListeners.current.delete(fn); }, []);
   const [typingUsers, setTypingUsers] = useState({});
   const [presence, setPresence] = useState({});
   const [pinnedIds, setPinnedIds] = useState([]);
@@ -4428,6 +4437,9 @@ export default function App() {
   const [accounts, setAccounts] = useState([]);
   const [addingAccount, setAddingAccount] = useState(false);
   const wsRef = useRef(null);
+  const meRef = useRef(null);
+  const refreshTimer = useRef(null);
+  const viewedRef = useRef([]);
   const typingTimers = useRef({});
   const lastTypingSent = useRef(0);
 
@@ -4505,6 +4517,11 @@ export default function App() {
     })();
   }, []);
 
+  const refreshChatsDebounced = useCallback(() => {
+    clearTimeout(refreshTimer.current);
+    refreshTimer.current = setTimeout(() => refreshChatsRef.current?.(), 1500);
+  }, []);
+  const refreshChatsRef = useRef(null);
   const refreshChats = useCallback(async () => {
     if (!token) return;
     setRefreshing(true);
@@ -4512,6 +4529,9 @@ export default function App() {
     finally { setRefreshing(false); }
   }, [api, token]);
 
+  refreshChatsRef.current = refreshChats;
+  meRef.current = me;
+  viewedRef.current = viewedStatusIds;
   useEffect(() => {
     if (!token || !chats.length) return undefined;
     const t = setTimeout(() => {
@@ -4524,9 +4544,9 @@ export default function App() {
     if (!token || !me) return;
     try {
       const data = await api.get('/api/status');
-      setStatusData(normalizeStatus(data, me, viewedStatusIds));
+      setStatusData(normalizeStatus(data, me, viewedRef.current));
     } catch { setStatusData({ mine: [], groups: [] }); }
-  }, [api, token, me, viewedStatusIds]);
+  }, [api, token, me]);
 
   const activateAccount = useCallback((acc) => {
     setServerState(acc.server || DEFAULT_SERVER);
@@ -4557,6 +4577,7 @@ export default function App() {
 
   useEffect(() => {
     if (!token) return;
+    refreshChats();
     (async () => {
       try {
         const data = await api.get('/api/me');
@@ -4565,7 +4586,6 @@ export default function App() {
       } catch (e) {
         if (/401|unauthor/i.test(e.message)) logout();
       }
-      refreshChats();
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
@@ -4584,7 +4604,7 @@ export default function App() {
       ws.onmessage = (e) => {
         let ev;
         try { ev = JSON.parse(e.data); } catch { return; }
-        setWsEvent({ event: ev, at: Date.now() });
+        wsListeners.current.forEach((fn) => { try { fn(ev); } catch { /* listener */ } });
         if (ev.type === 'typing' && ev.chatId && ev.userId) {
           if (ev.typing === false) {
             setTypingUsers((prev) => ({ ...prev, [ev.chatId]: (prev[ev.chatId] || []).filter((id) => id !== ev.userId) }));
@@ -4602,8 +4622,17 @@ export default function App() {
               ? 'online'
               : { lastSeenAt: ev.lastSeenAt || null },
           }));
-        } else if (['message:new', 'message:edit', 'message:delete'].includes(ev.type)) {
-          refreshChats();
+        } else if (ev.type === 'message:new') {
+          const m = ev.message || ev;
+          setChats((prev) => {
+            const i = prev.findIndex((c) => String(c.id) === String(ev.chatId ?? m.chatId));
+            if (i < 0) { refreshChats(); return prev; }
+            const c = { ...prev[i], lastMessage: m, updatedAt: m.createdAt,
+              unreadCount: m.senderId === meRef.current?.id ? (prev[i].unreadCount || 0) : (prev[i].unreadCount || 0) + 1 };
+            return [c, ...prev.filter((_, j) => j !== i)];
+          });
+        } else if (['message:edit', 'message:delete'].includes(ev.type)) {
+          refreshChatsDebounced();
         } else if (String(ev.type || '').startsWith('status')) {
           refreshStatus();
         }
@@ -4625,10 +4654,9 @@ export default function App() {
   const push = useCallback((screen) => setStack((prev) => [...prev, screen]), []);
   const pop = useCallback(() => {
     setStack((prev) => prev.slice(0, -1));
-    refreshChats();
-  }, [refreshChats]);
+  }, []);
   const replace = useCallback((screen) => setStack((prev) => [...prev.slice(0, -1), screen]), []);
-  const popToRoot = useCallback(() => { setStack([]); refreshChats(); }, [refreshChats]);
+  const popToRoot = useCallback(() => { setStack([]); }, []);
 
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -4642,8 +4670,7 @@ export default function App() {
     if (!chat?.id) return;
     setChats((prev) => (prev.some((c) => String(c.id) === String(chat.id)) ? prev : [chat, ...prev]));
     setStack([{ name: 'chat', chat }]);
-    refreshChats();
-  }, [refreshChats]);
+  }, []);
 
   const typingChats = useMemo(() => {
     const out = {};
@@ -4776,7 +4803,7 @@ export default function App() {
 
   const ctx = {
     api, me, setMe, chats, tab, setTab, push, pop, replace, popToRoot, openChat,
-    refreshChats, refreshing, wsEvent, typingUsers, typingChats, presence,
+    refreshChats, refreshing, subscribeWs, typingUsers, typingChats, presence,
     sendTyping, pinnedIds, togglePinChat, toggleMuteChat, archiveChat, blockUser,
     statusData, refreshStatus, statusUnread, viewedStatusIds, markStatusViewed,
     localStarred, setLocalStarred, postStatusFromCamera, logout, server, setServer,
@@ -4865,6 +4892,8 @@ export default function App() {
           <LinkedDevicesScreen ctx={ctx} pop={pop} />
         ) : top.name === 'bots' ? (
           <BotsScreen ctx={ctx} pop={pop} />
+        ) : top.name === 'you' ? (
+          <YouTab ctx={ctx} pop={pop} />
         ) : top.name === 'qr' ? (
           <QrScreen ctx={ctx} pop={pop} />
         ) : top.name === 'scanQr' ? (
@@ -4876,7 +4905,6 @@ export default function App() {
           {tab === 'updates' && <UpdatesTab ctx={ctx} />}
           {tab === 'communities' && <CommunitiesTab ctx={ctx} />}
           {tab === 'calls' && <CallsTab ctx={ctx} />}
-          {tab === 'you' && <YouTab ctx={ctx} />}
           <BottomNav ctx={ctx} />
         </>
       )}
@@ -4892,23 +4920,24 @@ function makeStyles() {
     height: 60, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
     paddingLeft: 16, paddingRight: 6, backgroundColor: C.bg,
   },
-  mainTitle: { color: C.text, fontSize: 22, fontWeight: '600' },
+  mainTitle: { color: C.text, fontSize: 22, fontWeight: '700' },
   screenHeader: {
     minHeight: 56, flexDirection: 'row', alignItems: 'center',
-    paddingLeft: 10, paddingRight: 6, paddingVertical: 6, backgroundColor: C.surface,
+    paddingLeft: 10, paddingRight: 6, paddingVertical: 6, backgroundColor: C.bg,
   },
   screenTitle: { color: C.text, fontSize: 19, fontWeight: '600' },
   screenSub: { color: C.muted, fontSize: 13 },
   searchPill: {
-    height: 40, borderRadius: 24, backgroundColor: C.raised, marginVertical: 6,
+    height: 47, borderRadius: 24, backgroundColor: C.searchFill, marginVertical: 4,
     flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 8, gap: 10,
   },
   searchInput: { flex: 1, color: C.text, fontSize: 16, paddingVertical: 0 },
   chip: {
-    height: 32, borderRadius: 16, backgroundColor: C.chip,
+    height: 32, borderRadius: 16, backgroundColor: 'transparent',
+    borderWidth: 1, borderColor: 'rgba(134,150,160,0.35)',
     paddingHorizontal: 14, alignItems: 'center', justifyContent: 'center',
   },
-  chipActive: { backgroundColor: C.chipActive },
+  chipActive: { backgroundColor: C.chipActive, borderColor: 'transparent' },
   chipText: { color: C.muted, fontSize: 14, fontWeight: '500' },
   sectionLabel: {
     color: C.muted, fontSize: 14, fontWeight: '600',
@@ -4925,18 +4954,18 @@ function makeStyles() {
   rowTime: { color: C.muted, fontSize: 12 },
   rowPreview: { color: C.muted, fontSize: 14, flexShrink: 1 },
   badge: {
-    backgroundColor: C.accent, borderRadius: 10, minWidth: 20, height: 20,
+    backgroundColor: C.bright, borderRadius: 10, minWidth: 20, height: 20,
     alignItems: 'center', justifyContent: 'center', paddingHorizontal: 6, marginLeft: 6,
   },
   badgeText: { color: '#0B141A', fontSize: 12, fontWeight: '700' },
   plusBadge: {
     position: 'absolute', right: -2, bottom: -2, width: 22, height: 22, borderRadius: 11,
-    backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center',
+    backgroundColor: C.bright, alignItems: 'center', justifyContent: 'center',
     borderWidth: 2, borderColor: C.bg,
   },
   fab: {
     position: 'absolute', right: 16, bottom: 20, width: 56, height: 56, borderRadius: 16,
-    backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center', elevation: 6,
+    backgroundColor: C.bright, alignItems: 'center', justifyContent: 'center', elevation: 6,
     shadowColor: '#000', shadowOpacity: 0.35, shadowRadius: 6, shadowOffset: { width: 0, height: 3 },
   },
   fabSecondary: { backgroundColor: C.raised },
@@ -4946,22 +4975,22 @@ function makeStyles() {
   },
   roundBtn: { width: 49, height: 49, borderRadius: 24.5, alignItems: 'center', justifyContent: 'center' },
   bottomNav: {
-    height: 64, flexDirection: 'row', backgroundColor: C.surface,
+    height: 64, flexDirection: 'row', backgroundColor: C.bg,
     borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.divider, paddingBottom: 4,
   },
   navItem: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 2 },
   navPill: {
-    width: 56, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center',
+    width: 64, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center',
   },
   navLabel: { color: C.text, fontSize: 12 },
   navBadge: {
-    position: 'absolute', top: -2, right: 6, backgroundColor: C.accent, borderRadius: 9,
+    position: 'absolute', top: -2, right: 6, backgroundColor: C.bright, borderRadius: 9,
     minWidth: 18, height: 18, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4,
   },
   navBadgeText: { color: '#0B141A', fontSize: 11, fontWeight: '700' },
   menuCard: {
-    position: 'absolute', top: TOP_INSET + 6, right: 8, minWidth: 210,
-    backgroundColor: C.raised, borderRadius: 12, paddingVertical: 8, elevation: 8,
+    position: 'absolute', top: TOP_INSET + 6, right: 8, width: 194,
+    backgroundColor: C.surface, borderRadius: 12, paddingVertical: 8, elevation: 8,
     shadowColor: '#000', shadowOpacity: 0.4, shadowRadius: 10, shadowOffset: { width: 0, height: 4 },
   },
   menuRow: { paddingHorizontal: 18, paddingVertical: 13 },
@@ -4980,10 +5009,10 @@ function makeStyles() {
     borderBottomWidth: 1.5, borderBottomColor: C.accent,
   },
   primaryBtn: {
-    backgroundColor: C.accentDim, borderRadius: 24, height: 48, alignItems: 'center',
+    backgroundColor: C.bright, borderRadius: 20, height: 40, alignItems: 'center',
     justifyContent: 'center', marginVertical: 8, paddingHorizontal: 24,
   },
-  primaryBtnText: { color: '#fff', fontSize: 16, fontWeight: '600' },
+  primaryBtnText: { color: '#0B1014', fontSize: 16, fontWeight: '600' },
   link: { color: C.accent, fontSize: 15, marginTop: 14, textAlign: 'center' },
   authWrap: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: 28 },
   logoBubble: {
@@ -4994,8 +5023,8 @@ function makeStyles() {
   appName: { color: C.text, fontSize: 32, fontWeight: '700' },
   authSub: { color: C.muted, fontSize: 16, marginVertical: 18 },
   settingsRow: {
-    flexDirection: 'row', alignItems: 'center', minHeight: 64,
-    paddingHorizontal: 16, paddingVertical: 8,
+    flexDirection: 'row', alignItems: 'center', minHeight: 72,
+    paddingHorizontal: 20, paddingVertical: 8,
   },
   settingsTitle: { color: C.text, fontSize: 16.5 },
   dateChipWrap: { alignItems: 'center', marginVertical: 10 },
@@ -5039,11 +5068,11 @@ function makeStyles() {
   composer: { flexDirection: 'row', alignItems: 'flex-end', paddingHorizontal: 6, paddingVertical: 6, gap: 6 },
   composerBox: {
     flex: 1, flexDirection: 'row', alignItems: 'center', backgroundColor: C.raised,
-    borderRadius: 24, minHeight: 48, paddingLeft: 10, paddingRight: 8, paddingVertical: 4,
+    borderRadius: 24, minHeight: 47, paddingLeft: 10, paddingRight: 8, paddingVertical: 4,
   },
   composerInput: { flex: 1, color: C.text, fontSize: 16, maxHeight: 120, paddingVertical: 6, paddingHorizontal: 4 },
   sendBtn: {
-    width: 48, height: 48, borderRadius: 24, backgroundColor: C.accent,
+    width: 47, height: 47, borderRadius: 23.5, backgroundColor: C.bright,
     alignItems: 'center', justifyContent: 'center',
   },
   channelNote: {

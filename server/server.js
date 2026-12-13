@@ -232,8 +232,10 @@ async function serializeMessages(messages, viewerId = null) {
 }
 async function serializeChat(chat, forUserId, { light = false } = {}) {
   const members = await store.getMembers(chat.id);
+  const usersById = store.getUsersByIds
+    ? await store.getUsersByIds(members.map((m) => m.userId)) : new Map();
   const memberUsers = await Promise.all(members.map(async (m) => {
-    const u = await store.getUserById(m.userId);
+    const u = usersById.get(m.userId) || await store.getUserById(m.userId);
     const pub = publicUser(u, forUserId);
     if (light) {
       // Chat-list payload trim: list rows only need identity + avatar.
@@ -249,7 +251,7 @@ async function serializeChat(chat, forUserId, { light = false } = {}) {
   const mine = members.find((m) => m.userId === forUserId) || null;
   const [last, pinnedMessage, unreadCount] = await Promise.all([
     store.lastMessage(chat.id),
-    store.getPinnedMessage(chat.id),
+    light ? Promise.resolve(null) : store.getPinnedMessage(chat.id),
     mine ? store.unreadCount(chat.id, forUserId, mine.lastReadAt) : Promise.resolve(0),
   ]);
   const peer = chat.type === 'dm'
