@@ -1019,6 +1019,18 @@ async function route(req, res) {
       const message = await createAndBroadcastMessage(chat, user, { type, body: text, mediaUrl, replyToId });
       return sendJson(res, 201, { message, chatId: chat.id });
     }
+    if (method === 'GET' && pathname === '/api/bot/updates') {
+      // Polling fallback when WebSocket is unavailable (e.g. proxy drops).
+      const since = url.searchParams.get('since') || null;
+      const limit = Math.max(1, Math.min(parseInt(url.searchParams.get('limit') || '100', 10) || 100, 500));
+      const messages = await store.listRecentMessagesForUser(user.id, since, limit);
+      const serialized = await serializeMessages(messages);
+      return sendJson(res, 200, {
+        messages: serialized,
+        serverTime: nowIso(),
+        nextSince: serialized.length ? serialized[serialized.length - 1].createdAt : since,
+      });
+    }
     if (method === 'GET' && pathname === '/api/bot/chats') {
       const memberships = await store.getMemberships(user.id);
       const chats = [];

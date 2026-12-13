@@ -119,6 +119,13 @@ class MemoryStore {
     for (const u of this.users.values()) if (u.isBot && hash && u.botTokenHash === hash) return { ...u };
     return null;
   }
+  async listRecentMessagesForUser(userId, sinceIso, limit = 100) {
+    const chatIds = new Set(this.members.filter((m) => m.userId === userId).map((m) => m.chatId));
+    return [...this.messages.values()]
+      .filter((m) => chatIds.has(m.chatId) && (!sinceIso || m.createdAt > sinceIso))
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))
+      .slice(-limit).map((m) => ({ ...m }));
+  }
   async listBots(ownerId) {
     return [...this.users.values()].filter((u) => u.isBot && u.botOwnerId === ownerId).map((u) => ({ ...u }));
   }
@@ -861,6 +868,15 @@ class PgStore {
     return mapUser(rows[0]) || null;
   }
 
+  async listRecentMessagesForUser(userId, sinceIso, limit = 100) {
+    const { rows } = await this.q(
+      `SELECT m.* FROM berachat.messages m
+        JOIN berachat.chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = $1
+        WHERE ($2::timestamptz IS NULL OR m.created_at > $2)
+        ORDER BY m.created_at DESC LIMIT $3`,
+      [userId, sinceIso || null, limit]);
+    return rows.map(mapMessage).reverse();
+  }
   async getBotByTokenHash(hash) {
     if (!hash) return null;
     const { rows } = await this.q('SELECT * FROM berachat.users WHERE is_bot AND bot_token_hash=$1', [hash]);
