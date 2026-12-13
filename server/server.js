@@ -260,7 +260,7 @@ const BERA_AI_SYSTEM_PROMPT =
 /**
  * Groq brain. Active when GROQ_API_KEY is set.
  * Endpoint: GROQ_BASE_URL (default https://api.groq.com/openai/v1) + /chat/completions
- * Model: GROQ_MODEL (default llama-3.3-70b-versatile).
+ * Model: GROQ_MODEL (default openai/gpt-oss-120b, fallbacks tried on 404).
  * The key is only sent as the Authorization header; it is never logged.
  */
 async function groqReply(chat, sender) {
@@ -268,7 +268,7 @@ async function groqReply(chat, sender) {
   if (!key) return null;
   const base = String(process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1').replace(/\/+$/, '');
   const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
-  const model = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+  const models = process.env.GROQ_MODEL ? [process.env.GROQ_MODEL] : ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b'];
   // Last ~10 text messages of this DM as conversation history.
   const history = (await store.listMessages(chat.id, { limit: 10 }))
     .filter((m) => !m.deleted && m.type === 'text' && m.body)
@@ -277,6 +277,7 @@ async function groqReply(chat, sender) {
       content: m.body,
     }));
   if (!history.length) return null;
+  for (const model of models) {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30000);
@@ -296,8 +297,8 @@ async function groqReply(chat, sender) {
     });
     clearTimeout(timer);
     if (!res.ok) {
-      console.error(`Groq reply failed: HTTP ${res.status}`);
-      return null;
+      console.error(`Groq reply failed: HTTP ${res.status} model ${model}`);
+      continue;
     }
     const data = await res.json().catch(() => null);
     const reply = data && data.choices && data.choices[0] && data.choices[0].message
@@ -306,8 +307,10 @@ async function groqReply(chat, sender) {
     return typeof reply === 'string' && reply.trim() ? reply.trim() : null;
   } catch (err) {
     console.error('Groq reply failed:', err && err.name);
-    return null;
+    continue;
   }
+  }
+  return null;
 }
 
 async function maybeBeraAiReply(chat, incoming, sender) {

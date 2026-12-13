@@ -615,7 +615,7 @@ async function main() {
       check('Groq request: endpoint + bearer key + default model',
         greq.url === '/openai/v1/chat/completions'
         && greq.auth === 'Bearer test-groq-key'
-        && greq.body && greq.body.model === 'llama-3.3-70b-versatile',
+        && greq.body && greq.body.model === 'openai/gpt-oss-120b',
         JSON.stringify({ url: greq.url, model: greq.body && greq.body.model }));
       check('Groq request: system prompt + history with user question',
         !!(greq.body && Array.isArray(greq.body.messages)
