@@ -1,0 +1,7 @@
+node_modules/
+app/android/
+app/ios/
+server/uploads/*
+!server/uploads/.gitkeep
+*.apk
+.env
