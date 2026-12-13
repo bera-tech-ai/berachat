@@ -70,7 +70,7 @@ function applyPrefs() {
   if (typeof makeStyles === 'function') s = makeStyles();
 }
 const DEVICE_NAME = Platform.OS === 'ios' ? 'iPhone' : Platform.OS === 'android' ? 'Android phone' : 'BeraChat device';
-const APP_VERSION = '1.4.2';
+const APP_VERSION = '1.4.3';
 const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-417bb0b41e6a14';
 const LEGACY_SERVERS = ['https://berachat-beratech.manus.space', 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b'];
 const REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
@@ -417,7 +417,12 @@ const UserRow = React.memo(function UserRow({ user, api, selected, onPress, subt
     <Pressable style={s.row} onPress={onPress} android_ripple={{ color: 'rgba(233,237,239,0.06)' }}>
       <Avatar name={name} size={49} uri={api ? api.abs(userAvatar(user)) : userAvatar(user)} />
       <View style={s.rowBody}>
-        <Text style={s.rowTitle} numberOfLines={1}>{name}</Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+          <Text style={s.rowTitle} numberOfLines={1}>{name}</Text>
+          {(user.isSystem || user.isBot) && (
+            <MaterialCommunityIcons name="check-decagram" size={16} color={C.bright} style={{ marginLeft: 5 }} />
+          )}
+        </View>
         <Text style={s.rowPreview} numberOfLines={1}>
           {subtitle || `@${user.username}${user.about ? ' · ' + user.about : ''}`}
         </Text>
@@ -3293,10 +3298,12 @@ async function discoverPhones(api, phones) {
 }
 
 function NewChatScreen({ ctx, pop }) {
-  const { api, push, openChat } = ctx;
+  const { api, push, openChat, me } = ctx;
   const { q, setQ, results, busy } = useUserSearch(api);
-  const [contacts, setContacts] = useState(null); // {onApp:[], invite:[{name,phone}]}
+  const [contacts, setContacts] = useState(null);
   const [syncing, setSyncing] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [menu, setMenu] = useState(false);
 
   async function start(user) {
     try {
@@ -3304,13 +3311,19 @@ function NewChatScreen({ ctx, pop }) {
       openChat(data.chat || data);
     } catch (e) { Alert.alert('BeraChat', e.message); }
   }
+  async function messageYourself() {
+    try {
+      const data = await api.post('/api/chats', { userId: me.id });
+      openChat(data.chat || data);
+    } catch (e) { Alert.alert('BeraChat', e.message); }
+  }
 
-  async function syncContacts() {
+  const syncContacts = useCallback(async (silent) => {
     setSyncing(true);
     try {
-      const perm = await Contacts.requestPermissionsAsync();
+      const perm = silent ? await Contacts.getPermissionsAsync() : await Contacts.requestPermissionsAsync();
       if (perm.status !== 'granted') {
-        Alert.alert('BeraChat', 'Contacts permission is needed to find friends from your phone book. You can still search by username.');
+        if (!silent) Alert.alert('BeraChat', 'Contacts permission is needed to find friends from your phone book. You can still search by username.');
         return;
       }
       const { data } = await Contacts.getContactsAsync({
@@ -3322,82 +3335,117 @@ function NewChatScreen({ ctx, pop }) {
           if (p.number) entries.push({ name: c.name || p.number, phone: p.number });
         });
       });
-      if (!entries.length) {
-        setContacts({ onApp: [], invite: [] });
-        Alert.alert('BeraChat', 'No phone numbers found in your contacts.');
-        return;
-      }
+      if (!entries.length) { setContacts({ onApp: [], invite: [] }); return; }
       const found = await discoverPhones(api, entries.map((e) => e.phone));
       const foundPhones = new Set(found.map((u) => String(u.phone || '').replace(/\D/g, '').slice(-9)));
-      const invite = entries.filter((e) => !foundPhones.has(e.phone.replace(/\D/g, '').slice(-9)));
-      // de-dupe invite list by number
       const seen = new Set();
       setContacts({
         onApp: found,
-        invite: invite.filter((e) => {
-          const k = e.phone.replace(/\D/g, '').slice(-9);
-          if (seen.has(k)) return false;
-          seen.add(k);
-          return true;
-        }).slice(0, 100),
+        invite: entries.filter((e) => !foundPhones.has(e.phone.replace(/\D/g, '').slice(-9)))
+          .filter((e) => {
+            const k = e.phone.replace(/\D/g, '').slice(-9);
+            if (seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          }).slice(0, 100),
       });
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setSyncing(false); }
-  }
+    } catch (e) { if (!silent) Alert.alert('BeraChat', e.message); } finally { setSyncing(false); }
+  }, [api]);
+  useEffect(() => { syncContacts(true); }, [syncContacts]);
+
+  const searching = q.trim().length >= 2;
+  const count = contacts ? contacts.onApp.length + contacts.invite.length : null;
+  const greenRow = (icon, label, onPress, right) => (
+    <Pressable style={s.row} onPress={onPress} android_ripple={{ color: 'rgba(233,237,239,0.06)' }}>
+      <View style={{ width: 49, height: 49, borderRadius: 25, backgroundColor: C.bright, alignItems: 'center', justifyContent: 'center' }}>
+        <Ionicons name={icon} size={24} color="#0B1014" />
+      </View>
+      <View style={[s.rowBody, { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }]}>
+        <Text style={s.rowTitle}>{label}</Text>
+        {right}
+      </View>
+    </Pressable>
+  );
 
   const header = (
     <View>
-      <Pressable style={s.row} onPress={() => push({ name: 'newGroup' })}>
-        <View style={[s.roundBtn, { backgroundColor: C.accent }]}><Ionicons name="people" size={22} color="#0B141A" /></View>
-        <View style={[s.rowBody, s.rowDivider]}><Text style={s.rowTitle}>New group</Text></View>
-      </Pressable>
-      <Pressable style={s.row} onPress={() => push({ name: 'newBroadcast' })}>
-        <View style={[s.roundBtn, { backgroundColor: C.accent }]}><MaterialCommunityIcons name="broadcast" size={22} color="#0B141A" /></View>
-        <View style={[s.rowBody, s.rowDivider]}><Text style={s.rowTitle}>New broadcast</Text></View>
-      </Pressable>
-      <Pressable style={s.row} onPress={() => push({ name: 'newChannel' })}>
-        <View style={[s.roundBtn, { backgroundColor: C.accent }]}><Ionicons name="megaphone" size={22} color="#0B141A" /></View>
-        <View style={[s.rowBody, s.rowDivider]}><Text style={s.rowTitle}>New channel</Text></View>
-      </Pressable>
-      <Pressable style={s.row} onPress={syncContacts}>
-        <View style={[s.roundBtn, { backgroundColor: C.accent }]}>
-          {syncing ? <ActivityIndicator color="#0B141A" size="small" /> : <Ionicons name="person-add" size={22} color="#0B141A" />}
-        </View>
-        <View style={[s.rowBody, s.rowDivider]}>
-          <Text style={s.rowTitle}>Find contacts from phone book</Text>
-          <Text style={s.rowPreview}>See who is already on BeraChat</Text>
-        </View>
-      </Pressable>
-      <View style={{ paddingHorizontal: 12 }}>
-        <SearchPill value={q} onChangeText={setQ} placeholder="Search by username" />
-      </View>
-      {busy && <ActivityIndicator color={C.accent} style={{ marginTop: 10 }} />}
-      {q.trim().length >= 2 && <SectionLabel>Search results</SectionLabel>}
-      {contacts && q.trim().length < 2 && <SectionLabel>Contacts on BeraChat</SectionLabel>}
+      {greenRow('people', 'New group', () => push({ name: 'newGroup' }))}
+      {greenRow('person-add', 'New contact', () => push({ name: 'newContact' }),
+        <Pressable hitSlop={10} onPress={() => push({ name: 'scanQr' })}>
+          <Ionicons name="qr-code-outline" size={24} color={C.muted} />
+        </Pressable>)}
+      {greenRow('people-circle', 'New community', () => push({ name: 'newCommunity' }))}
+      {greenRow('calendar', 'New event', () => push({ name: 'events' }))}
+      {!searching && (
+        <>
+          <Text style={{ color: C.muted, fontSize: 14, fontWeight: '500', paddingHorizontal: 20, marginTop: 18, marginBottom: 6 }}>
+            Contacts on BeraChat
+          </Text>
+          <Pressable style={s.row} onPress={messageYourself} android_ripple={{ color: 'rgba(233,237,239,0.06)' }}>
+            <Avatar name={me?.name || me?.username} size={49} uri={api.abs(userAvatar(me))} />
+            <View style={s.rowBody}>
+              <Text style={s.rowTitle} numberOfLines={1}>{me?.name || me?.username} (You)</Text>
+              <Text style={s.rowPreview} numberOfLines={1}>Message yourself</Text>
+            </View>
+          </Pressable>
+          {!contacts && (
+            <Pressable style={s.row} onPress={() => syncContacts(false)}>
+              <View style={{ width: 49, height: 49, borderRadius: 25, backgroundColor: C.raised, alignItems: 'center', justifyContent: 'center' }}>
+                {syncing ? <ActivityIndicator color={C.bright} size="small" /> : <Ionicons name="sync" size={22} color={C.bright} />}
+              </View>
+              <View style={s.rowBody}>
+                <Text style={s.rowTitle}>Find contacts from phone book</Text>
+                <Text style={s.rowPreview}>See who is already on BeraChat</Text>
+              </View>
+            </Pressable>
+          )}
+        </>
+      )}
+      {searching && <SectionLabel>Search results</SectionLabel>}
+      {busy && <ActivityIndicator color={C.bright} style={{ marginTop: 10 }} />}
     </View>
   );
 
-  const searching = q.trim().length >= 2;
   return (
     <View style={{ flex: 1 }}>
-      <ScreenHeader title="New chat" onBack={pop}
-        right={<IconBtn name="ellipsis-vertical" onPress={() => push({ name: 'contacts' })} />} />
+      <View style={{ flexDirection: 'row', alignItems: 'center', height: 56, paddingLeft: 4, paddingRight: 8 }}>
+        <IconBtn name="arrow-back" onPress={pop} />
+        <View style={{ flex: 1, marginLeft: 8 }}>
+          <Text style={{ color: C.text, fontSize: 20, fontWeight: '500' }}>Select contact</Text>
+          <Text style={{ color: C.muted, fontSize: 13 }}>
+            {count === null ? 'BeraChat contacts' : `${count} contact${count === 1 ? '' : 's'}`}
+          </Text>
+        </View>
+        <IconBtn name="search" onPress={() => setSearchOpen((v) => !v)} />
+        <IconBtn name="ellipsis-vertical" onPress={() => setMenu(true)} />
+      </View>
+      {searchOpen && (
+        <View style={{ paddingHorizontal: 12, paddingBottom: 6 }}>
+          <SearchPill value={q} onChangeText={setQ} placeholder="Search name or username" autoFocus />
+        </View>
+      )}
       <FlatList windowSize={7} initialNumToRender={12} maxToRenderPerBatch={10} removeClippedSubviews
         data={searching ? results : contacts?.onApp || []}
         keyExtractor={(u, i) => String(u.id ?? i)}
         ListHeaderComponent={header}
-        renderItem={({ item }) => <UserRow user={item} api={api} onPress={() => start(item)} />}
+        renderItem={({ item }) => (
+          <UserRow user={item} api={api} onPress={() => start(item)}
+            subtitle={item.about || item.statusText || `@${item.username}`} />
+        )}
         ListFooterComponent={!searching && contacts?.invite?.length ? (
           <View>
-            <SectionLabel>Invite to BeraChat</SectionLabel>
+            <Text style={{ color: C.muted, fontSize: 14, fontWeight: '500', paddingHorizontal: 20, marginTop: 18, marginBottom: 6 }}>
+              Invite to BeraChat
+            </Text>
             {contacts.invite.map((e) => (
               <Pressable key={e.phone} style={s.row}
-                onPress={() => Share.share({ message: `Chat with me on BeraChat! Download it and find me there.` })}>
+                onPress={() => Share.share({ message: 'Chat with me on BeraChat! Download it and find me there.' })}>
                 <Avatar name={e.name} size={49} />
-                <View style={[s.rowBody, s.rowDivider]}>
+                <View style={s.rowBody}>
                   <Text style={s.rowTitle} numberOfLines={1}>{e.name}</Text>
                   <Text style={s.rowPreview} numberOfLines={1}>{e.phone}</Text>
                 </View>
-                <Text style={{ color: C.accent, fontWeight: '600', fontSize: 14 }}>Invite</Text>
+                <Text style={{ color: C.bright, fontWeight: '600', fontSize: 14 }}>Invite</Text>
               </Pressable>
             ))}
           </View>
@@ -3405,12 +3453,209 @@ function NewChatScreen({ ctx, pop }) {
         ListEmptyComponent={
           searching && !busy
             ? <Text style={[s.hint, { textAlign: 'center', marginTop: 24 }]}>No BeraChat user found for “{q.trim()}”.</Text>
-            : contacts && !contacts.onApp.length
-              ? <Text style={[s.hint, { textAlign: 'center', marginTop: 24, paddingHorizontal: 24 }]}>None of your contacts are on BeraChat yet. Invite them below, or search by username.</Text>
-              : null
+            : null
         }
         contentContainerStyle={{ paddingBottom: 40 }}
       />
+      <Modal visible={menu} transparent animationType="fade" onRequestClose={() => setMenu(false)}>
+        <Pressable style={{ flex: 1 }} onPress={() => setMenu(false)}>
+          <View style={{ position: 'absolute', top: 52, right: 8, width: 220, backgroundColor: C.surface, borderRadius: 12, paddingVertical: 8, elevation: 8 }}>
+            {[['Refresh contacts', () => syncContacts(false)], ['Find by phone numbers', () => push({ name: 'contacts' })],
+              ['New broadcast', () => push({ name: 'newBroadcast' })], ['New channel', () => push({ name: 'newChannel' })]]
+              .map(([label, fn]) => (
+                <Pressable key={label} style={{ height: 48, justifyContent: 'center', paddingHorizontal: 18 }}
+                  onPress={() => { setMenu(false); fn(); }}>
+                  <Text style={{ color: C.text, fontSize: 16 }}>{label}</Text>
+                </Pressable>
+              ))}
+          </View>
+        </Pressable>
+      </Modal>
+    </View>
+  );
+}
+
+const COUNTRIES = [
+  { flag: '🇰🇪', name: 'Kenya', code: '+254' },
+  { flag: '🇺🇬', name: 'Uganda', code: '+256' },
+  { flag: '🇹🇿', name: 'Tanzania', code: '+255' },
+  { flag: '🇳🇬', name: 'Nigeria', code: '+234' },
+  { flag: '🇿🇦', name: 'South Africa', code: '+27' },
+  { flag: '🇺🇸', name: 'United States', code: '+1' },
+  { flag: '🇬🇧', name: 'United Kingdom', code: '+44' },
+];
+
+function NewContactScreen({ ctx, pop }) {
+  const { api, push, openChat } = ctx;
+  const [first, setFirst] = useState('');
+  const [last, setLast] = useState('');
+  const [showPhone, setShowPhone] = useState(false);
+  const [phone, setPhone] = useState('');
+  const [country, setCountry] = useState(COUNTRIES[0]);
+  const [countryOpen, setCountryOpen] = useState(false);
+  const [syncNumber, setSyncNumber] = useState(true);
+  const [showUsername, setShowUsername] = useState(false);
+  const [username, setUsername] = useState('');
+  const [syncTo, setSyncTo] = useState('Device');
+  const [syncToOpen, setSyncToOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const fullPhone = showPhone && phone.trim()
+    ? `${country.code}${phone.replace(/\D/g, '').replace(/^0+/, '')}` : '';
+  const valid = !!first.trim() && (fullPhone.replace(/\D/g, '').length >= 9 || username.trim().length >= 3);
+
+  const outlined = (label, value, setValue, props = {}) => (
+    <View style={{ marginHorizontal: 20, marginTop: 18 }}>
+      <Text style={{ color: C.muted, fontSize: 13, marginLeft: 14, marginBottom: -8, zIndex: 1, alignSelf: 'flex-start', backgroundColor: C.bg, paddingHorizontal: 4 }}>{label}</Text>
+      <TextInput value={value} onChangeText={setValue} placeholderTextColor={C.muted}
+        style={{ borderWidth: 1, borderColor: 'rgba(134,150,160,0.45)', borderRadius: 12, color: C.text, fontSize: 16, paddingHorizontal: 16, paddingVertical: 14 }}
+        {...props} />
+    </View>
+  );
+  const addPill = (label, onPress) => (
+    <Pressable onPress={onPress} style={{ flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-start', marginLeft: 20, marginTop: 22, borderWidth: 1, borderColor: 'rgba(134,150,160,0.45)', borderRadius: 24, paddingHorizontal: 18, height: 44 }}>
+      <Ionicons name="add" size={20} color={C.bright} />
+      <Text style={{ color: C.text, fontSize: 15, marginLeft: 6 }}>{label}</Text>
+    </Pressable>
+  );
+
+  async function save() {
+    if (!valid || busy) return;
+    setBusy(true);
+    const name = `${first.trim()} ${last.trim()}`.trim();
+    try {
+      if (syncNumber && fullPhone) {
+        const perm = await Contacts.requestPermissionsAsync();
+        if (perm.status === 'granted') {
+          await Contacts.addContactAsync({
+            [Contacts.Fields.FirstName]: first.trim(),
+            [Contacts.Fields.LastName]: last.trim(),
+            [Contacts.Fields.PhoneNumbers]: [{ label: 'mobile', number: fullPhone }],
+          }).catch(() => {});
+        }
+      }
+      let found = null;
+      if (fullPhone) found = (await discoverPhones(api, [fullPhone]).catch(() => []))[0] || null;
+      if (!found && username.trim()) {
+        const data = await api.get(`/api/users/search?q=${encodeURIComponent(username.trim().replace(/^@/, ''))}`).catch(() => ({}));
+        found = asArray(data, ['users', 'results'])
+          .find((u) => u.username === username.trim().replace(/^@/, '').toLowerCase()) || null;
+      }
+      if (found) {
+        Alert.alert('BeraChat', `${name} is on BeraChat as @${found.username}.`, [
+          { text: 'Later', style: 'cancel', onPress: pop },
+          {
+            text: 'Message', onPress: async () => {
+              const data = await api.post('/api/chats', { userId: found.id });
+              openChat(data.chat || data);
+            },
+          },
+        ]);
+      } else {
+        Alert.alert('BeraChat', `Contact saved${syncNumber && fullPhone ? ' to your phone' : ''}. They are not on BeraChat yet — invite them from Select contact.`,
+          [{ text: 'OK', onPress: pop }]);
+      }
+    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+  }
+
+  return (
+    <View style={{ flex: 1 }}>
+      <ScreenHeader title="New contact" onBack={pop}
+        right={<IconBtn name="qr-code-outline" onPress={() => push({ name: 'scanQr' })} />} />
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30 }}>
+        {outlined('First name', first, setFirst, { autoFocus: true, autoCapitalize: 'words' })}
+        {outlined('Last name', last, setLast, { autoCapitalize: 'words' })}
+
+        {!showPhone && addPill('Add phone number', () => setShowPhone(true))}
+        {showPhone && (
+          <View style={{ marginHorizontal: 20, marginTop: 22 }}>
+            <Text style={{ color: C.bright, fontSize: 13, marginLeft: 14, marginBottom: -8, zIndex: 1, alignSelf: 'flex-start', backgroundColor: C.bg, paddingHorizontal: 4 }}>Phone</Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', borderWidth: 1.5, borderColor: C.bright, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 6 }}>
+              <Pressable style={{ flexDirection: 'row', alignItems: 'center', paddingRight: 10 }} onPress={() => setCountryOpen(true)}>
+                <Text style={{ fontSize: 22 }}>{country.flag}</Text>
+                <Text style={{ color: C.text, fontSize: 16, marginLeft: 8 }}>{country.code}</Text>
+                <Ionicons name="chevron-down" size={16} color={C.muted} style={{ marginLeft: 2 }} />
+              </Pressable>
+              <View style={{ width: 1, height: 28, backgroundColor: C.divider }} />
+              <TextInput value={phone} onChangeText={setPhone} placeholder="712 345 678" placeholderTextColor={C.muted}
+                keyboardType="phone-pad" autoFocus
+                style={{ flex: 1, color: C.text, fontSize: 16, paddingHorizontal: 12, paddingVertical: 10 }} />
+              <Pressable hitSlop={8} onPress={() => { setShowPhone(false); setPhone(''); }}>
+                <View style={{ width: 26, height: 26, borderRadius: 13, backgroundColor: '#F15C6D', alignItems: 'center', justifyContent: 'center' }}>
+                  <Ionicons name="remove" size={18} color="#fff" />
+                </View>
+              </Pressable>
+            </View>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 16, paddingHorizontal: 4 }}>
+              <Text style={{ color: C.text, fontSize: 15 }}>Sync number to device</Text>
+              <Switch value={syncNumber} onValueChange={setSyncNumber}
+                trackColor={{ false: C.raised, true: C.bright }} thumbColor={syncNumber ? '#0B1014' : C.muted} />
+            </View>
+            {syncNumber && (
+              <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 6, paddingHorizontal: 4 }}>
+                <Ionicons name="checkmark-circle" size={16} color={C.bright} />
+                <Text style={{ color: C.muted, fontSize: 13, marginLeft: 6 }}>This number will be saved to your phone contacts.</Text>
+              </View>
+            )}
+          </View>
+        )}
+
+        {!showUsername && addPill('Add username', () => setShowUsername(true))}
+        {showUsername && outlined('Username', username, setUsername, { autoCapitalize: 'none', autoCorrect: false, placeholder: '@username' })}
+
+        <View style={{ flexDirection: 'row', alignItems: 'center', marginHorizontal: 20, marginTop: 28 }}>
+          <Text style={{ color: C.muted, fontSize: 15 }}>Sync to</Text>
+          <Pressable onPress={() => setSyncToOpen(true)}
+            style={{ flexDirection: 'row', alignItems: 'center', marginLeft: 14, borderWidth: 1, borderColor: 'rgba(134,150,160,0.45)', borderRadius: 24, paddingHorizontal: 16, height: 42 }}>
+            <Ionicons name="phone-portrait-outline" size={17} color={C.muted} />
+            <Text style={{ color: C.text, fontSize: 15, marginLeft: 8 }}>{syncTo}</Text>
+            <Ionicons name="chevron-down" size={16} color={C.muted} style={{ marginLeft: 6 }} />
+          </Pressable>
+        </View>
+      </ScrollView>
+
+      <View style={{ paddingHorizontal: 20, paddingBottom: 22, paddingTop: 8 }}>
+        <Pressable onPress={save} disabled={!valid || busy}
+          style={{ height: 50, borderRadius: 25, alignItems: 'center', justifyContent: 'center', backgroundColor: valid ? C.bright : C.raised }}>
+          {busy ? <ActivityIndicator color="#0B1014" />
+            : <Text style={{ color: valid ? '#0B1014' : C.muted, fontSize: 16, fontWeight: '600' }}>Save</Text>}
+        </Pressable>
+      </View>
+
+      <Modal visible={countryOpen} transparent animationType="slide" onRequestClose={() => setCountryOpen(false)}>
+        <Pressable style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'flex-end' }} onPress={() => setCountryOpen(false)}>
+          <Pressable style={{ backgroundColor: C.sheet, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 22, paddingBottom: 34 }} onPress={() => {}}>
+            <View style={{ width: 36, height: 4, borderRadius: 2, backgroundColor: C.muted, alignSelf: 'center', marginBottom: 14 }} />
+            <Text style={{ color: C.text, fontSize: 18, fontWeight: '600', marginBottom: 8 }}>Choose country</Text>
+            {COUNTRIES.map((c) => (
+              <Pressable key={c.code} style={{ flexDirection: 'row', alignItems: 'center', height: 54 }}
+                onPress={() => { setCountry(c); setCountryOpen(false); }}>
+                <Text style={{ fontSize: 24 }}>{c.flag}</Text>
+                <Text style={{ color: C.text, fontSize: 16, marginLeft: 14, flex: 1 }}>{c.name}</Text>
+                <Text style={{ color: C.muted, fontSize: 15 }}>{c.code}</Text>
+                {country.code === c.code && <Ionicons name="checkmark-circle" size={22} color={C.bright} style={{ marginLeft: 10 }} />}
+              </Pressable>
+            ))}
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      <Modal visible={syncToOpen} transparent animationType="slide" onRequestClose={() => setSyncToOpen(false)}>
+        <Pressable style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'flex-end' }} onPress={() => setSyncToOpen(false)}>
+          <Pressable style={{ backgroundColor: C.sheet, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 22, paddingBottom: 34 }} onPress={() => {}}>
+            <View style={{ width: 36, height: 4, borderRadius: 2, backgroundColor: C.muted, alignSelf: 'center', marginBottom: 14 }} />
+            <Text style={{ color: C.text, fontSize: 18, fontWeight: '600', marginBottom: 8 }}>Sync to</Text>
+            {['Device', 'BeraChat only'].map((o) => (
+              <Pressable key={o} style={{ flexDirection: 'row', alignItems: 'center', height: 54 }}
+                onPress={() => { setSyncTo(o); setSyncToOpen(false); if (o === 'BeraChat only') setSyncNumber(false); }}>
+                <Ionicons name={o === 'Device' ? 'phone-portrait-outline' : 'chatbubble-outline'} size={22} color={C.muted} />
+                <Text style={{ color: C.text, fontSize: 16, marginLeft: 14, flex: 1 }}>{o}</Text>
+                {syncTo === o && <Ionicons name="checkmark-circle" size={22} color={C.bright} />}
+              </Pressable>
+            ))}
+          </Pressable>
+        </Pressable>
+      </Modal>
     </View>
   );
 }
@@ -4972,6 +5217,8 @@ export default function App() {
           <InfoScreen ctx={ctx} pop={pop} chat={top.chat} />
         ) : top.name === 'newChat' ? (
           <NewChatScreen ctx={ctx} pop={pop} />
+        ) : top.name === 'newContact' ? (
+          <NewContactScreen ctx={ctx} pop={pop} />
         ) : top.name === 'contacts' ? (
           <ContactsScreen ctx={ctx} pop={pop} />
         ) : top.name === 'newGroup' ? (
