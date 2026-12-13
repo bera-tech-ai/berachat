@@ -29,8 +29,8 @@ const C = {
   blue: '#53BDEB', danger: '#F15C6D', tick: 'rgba(233,237,239,0.6)',
   chip: '#1F2C34', chipActive: '#0A332C', pillNav: '#1F2C34',
 };
-const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b';
-const LEGACY_SERVERS = ['https://berachat-beratech.manus.space'];
+const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-417bb0b41e6a14';
+const LEGACY_SERVERS = ['https://berachat-beratech.manus.space', 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b'];
 const REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
 const EMOJIS = ['😀','😂','🤣','😊','😍','😘','😎','🤔','😴','😭','😡','🥳','👍','👏','🙏','💪','🔥','❤️','💯','🎉','😅','😉','🙂','🙃','😇','🤩','😋','🤨','😐','😬','🥺','😱','🤯','🥰','🥱','🤝','👋','✌️','🤞','👌','🙌','💔','💙','💚','⭐','🌟','☀️','🌙','⚽','🎵','🍔','☕'];
 const STATUS_COLORS = ['#00A884', '#7C4DFF', '#E91E63', '#FF7043', '#1E88E5', '#00897B', '#5E35B1', '#C62828', '#2E7D32', '#111B21'];
