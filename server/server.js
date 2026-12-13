@@ -12,7 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
-const { createStore, uuid, nowIso } = require('./store');
+const { createStore, uuid, nowIso, normalizePrivacy } = require('./store');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const TOKEN_SECRET = process.env.TOKEN_SECRET || process.env.JWT_SECRET || 'berachat-dev-secret-change-me';
@@ -110,22 +110,37 @@ function broadcastAll(event, exceptUserId = null) {
 /* ------------------------------------------------------------------ */
 /* Serializers                                                         */
 /* ------------------------------------------------------------------ */
-function publicUser(u) {
+/**
+ * Serialize a user for `viewerId` (null = some other user).
+ * Privacy: privacy.{photo,about,lastSeen} = 'everyone' | 'nobody'.
+ * For other viewers, 'nobody' hides photoUrl/avatarUrl (null), about (''),
+ * and lastSeenAt (null) + online (false). The owner always sees everything.
+ * avatarUrl is an alias of photoUrl (both always present, same value).
+ */
+function publicUser(u, viewerId = null) {
   if (!u) return null;
+  const privacy = normalizePrivacy(u.privacy || {});
+  const isSelf = viewerId != null && viewerId === u.id;
+  const hidePhoto = !isSelf && privacy.photo === 'nobody';
+  const hideAbout = !isSelf && privacy.about === 'nobody';
+  const hideLastSeen = !isSelf && privacy.lastSeen === 'nobody';
+  const photoUrl = hidePhoto ? null : (u.photoUrl || null);
   return {
     id: u.id,
     username: u.username,
     name: u.name || u.username,
-    about: u.about || '',
-    photoUrl: u.photoUrl || null,
+    about: hideAbout ? '' : (u.about || ''),
+    photoUrl,
+    avatarUrl: photoUrl,
     phone: u.phone || null,
     isSystem: !!u.isSystem,
-    online: isOnline(u.id),
-    lastSeenAt: u.lastSeenAt || null,
+    online: hideLastSeen ? false : isOnline(u.id),
+    lastSeenAt: hideLastSeen ? null : (u.lastSeenAt || null),
+    privacy,
     createdAt: u.createdAt,
   };
 }
-function publicMessage(m, reactions = []) {
+function publicMessage(m, reactions = [], starred = false) {
   return {
     id: m.id,
     chatId: m.chatId,
@@ -136,28 +151,34 @@ function publicMessage(m, reactions = []) {
     replyToId: m.replyToId || null,
     editedAt: m.editedAt || null,
     deleted: !!m.deleted,
+    pinned: !!m.pinned,
+    starred: !!starred,
     reactions: reactions.map((r) => ({ userId: r.userId, emoji: r.emoji })),
     createdAt: m.createdAt,
   };
 }
-async function serializeMessages(messages) {
+async function serializeMessages(messages, viewerId = null) {
   const reactions = await store.listReactionsForMessages(messages.map((m) => m.id));
   const byMessage = new Map();
   for (const r of reactions) {
     if (!byMessage.has(r.messageId)) byMessage.set(r.messageId, []);
     byMessage.get(r.messageId).push(r);
   }
-  return messages.map((m) => publicMessage(m, byMessage.get(m.id) || []));
+  const starredIds = viewerId
+    ? new Set(await store.starredMessageIds(viewerId, messages.map((m) => m.id)))
+    : new Set();
+  return messages.map((m) => publicMessage(m, byMessage.get(m.id) || [], starredIds.has(m.id)));
 }
 async function serializeChat(chat, forUserId) {
   const members = await store.getMembers(chat.id);
   const memberUsers = [];
   for (const m of members) {
     const u = await store.getUserById(m.userId);
-    memberUsers.push({ ...publicUser(u), role: m.role, joinedAt: m.joinedAt });
+    memberUsers.push({ ...publicUser(u, forUserId), role: m.role, joinedAt: m.joinedAt });
   }
   const mine = members.find((m) => m.userId === forUserId) || null;
   const last = await store.lastMessage(chat.id);
+  const pinnedMessage = await store.getPinnedMessage(chat.id);
   const peer = chat.type === 'dm'
     ? memberUsers.find((u) => u.id !== forUserId) || null
     : null;
@@ -172,9 +193,11 @@ async function serializeChat(chat, forUserId) {
     memberCount: memberUsers.length,
     archived: mine ? !!mine.archived : false,
     muted: mine ? !!mine.muted : false,
+    pinned: mine ? !!mine.pinned : false,
+    pinnedMessageId: pinnedMessage ? pinnedMessage.id : null,
     lastReadAt: mine ? mine.lastReadAt : null,
     unreadCount: mine ? await store.unreadCount(chat.id, forUserId, mine.lastReadAt) : 0,
-    lastMessage: last ? (await serializeMessages([last]))[0] : null,
+    lastMessage: last ? (await serializeMessages([last], forUserId))[0] : null,
     createdAt: chat.createdAt,
   };
 }
@@ -229,15 +252,75 @@ async function casperReply(text, user) {
   }
 }
 
+const BERA_AI_SYSTEM_PROMPT =
+  'You are Bera AI, the friendly assistant inside BeraChat, a chat app by BERA TECH. ' +
+  'Answer helpfully, warmly and concisely. Match the user\'s language: English, Kiswahili, ' +
+  'Sheng, or a natural mix. If you do not know something, say so honestly instead of inventing it.';
+
+/**
+ * Groq brain. Active when GROQ_API_KEY is set.
+ * Endpoint: GROQ_BASE_URL (default https://api.groq.com/openai/v1) + /chat/completions
+ * Model: GROQ_MODEL (default llama-3.3-70b-versatile).
+ * The key is only sent as the Authorization header; it is never logged.
+ */
+async function groqReply(chat, sender) {
+  const key = process.env.GROQ_API_KEY || null;
+  if (!key) return null;
+  const base = String(process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1').replace(/\/+$/, '');
+  const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+  const model = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+  // Last ~10 text messages of this DM as conversation history.
+  const history = (await store.listMessages(chat.id, { limit: 10 }))
+    .filter((m) => !m.deleted && m.type === 'text' && m.body)
+    .map((m) => ({
+      role: m.senderId === beraAi.id ? 'assistant' : 'user',
+      content: m.body,
+    }));
+  if (!history.length) return null;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${key}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: 'system', content: BERA_AI_SYSTEM_PROMPT }, ...history],
+        temperature: 0.7,
+        max_tokens: 1024,
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) {
+      console.error(`Groq reply failed: HTTP ${res.status}`);
+      return null;
+    }
+    const data = await res.json().catch(() => null);
+    const reply = data && data.choices && data.choices[0] && data.choices[0].message
+      ? data.choices[0].message.content
+      : null;
+    return typeof reply === 'string' && reply.trim() ? reply.trim() : null;
+  } catch (err) {
+    console.error('Groq reply failed:', err && err.name);
+    return null;
+  }
+}
+
 async function maybeBeraAiReply(chat, incoming, sender) {
   if (!beraAi || chat.type !== 'dm' || incoming.senderId === beraAi.id) return;
   const members = await store.getMembers(chat.id);
   if (!members.some((m) => m.userId === beraAi.id)) return;
   const text = incoming.type === 'text' ? (incoming.body || '') : '';
-  let reply = text ? await casperReply(text, sender) : null;
+  // Brain ladder: Groq (when key set) -> Casper (when configured) -> canned.
+  let reply = text ? await groqReply(chat, sender) : null;
+  if (!reply && text) reply = await casperReply(text, sender);
   if (!reply) {
     reply = text
-      ? "Hi, I'm Bera AI. My AI brain isn't connected on this server yet, so I can't answer properly — but your message reached me. Try again once Casper is configured."
+      ? "Hi, I'm Bera AI. My AI brain isn't connected on this server yet, so I can't answer properly — but your message reached me."
       : "Hi, I'm Bera AI. I can only read text for now — send me a text message.";
   }
   const msg = await store.createMessage({
@@ -303,6 +386,58 @@ async function requireMember(chatId, userId) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Shared helpers                                                      */
+/* ------------------------------------------------------------------ */
+async function ensureDm(userId, otherId) {
+  let chat = await store.findDm(userId, otherId);
+  if (!chat) {
+    chat = await store.createChat({ type: 'dm', ownerId: userId });
+    await store.addMember(chat.id, userId, 'member');
+    await store.addMember(chat.id, otherId, 'member');
+  }
+  return chat;
+}
+
+const STATUS_TTL_MS = 24 * 3600 * 1000;
+function publicStatusItem(st, { viewCount = 0, viewedByMe = false } = {}) {
+  return {
+    id: st.id,
+    userId: st.userId,
+    type: st.type,
+    text: st.text || null,
+    mediaUrl: st.mediaUrl || null,
+    bg: st.bg || null,
+    createdAt: st.createdAt,
+    expiresAt: st.expiresAt,
+    viewedByMe: !!viewedByMe,
+    viewCount,
+  };
+}
+function statusUser(u, viewerId) {
+  const pub = publicUser(u, viewerId);
+  return {
+    id: pub.id, name: pub.name, username: pub.username,
+    avatarUrl: pub.avatarUrl, photoUrl: pub.photoUrl,
+  };
+}
+async function serializeBroadcast(b, viewerId) {
+  const members = [];
+  for (const id of b.memberIds) {
+    const u = await store.getUserById(id);
+    if (u) members.push(publicUser(u, viewerId));
+  }
+  return {
+    id: b.id,
+    name: b.name,
+    ownerId: b.ownerId,
+    memberIds: b.memberIds,
+    members,
+    memberCount: b.memberIds.length,
+    createdAt: b.createdAt,
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* Routes                                                              */
 /* ------------------------------------------------------------------ */
 async function handleRegister(req, res) {
@@ -335,7 +470,7 @@ async function handleRegister(req, res) {
     body: `Karibu BeraChat, ${name}! I'm Bera AI. Message me here any time — and use Saved Messages to keep notes for yourself.`,
   });
 
-  sendJson(res, 201, { token: signToken(user.id), user: publicUser(user) });
+  sendJson(res, 201, { token: signToken(user.id), user: publicUser(user, user.id) });
 }
 
 async function handleLogin(req, res) {
@@ -349,7 +484,7 @@ async function handleLogin(req, res) {
   if (!user || !verifyPassword(password, user.passwordHash)) {
     throw new HttpError(401, 'Invalid username/phone or password');
   }
-  sendJson(res, 200, { token: signToken(user.id), user: publicUser(user) });
+  sendJson(res, 200, { token: signToken(user.id), user: publicUser(user, user.id) });
 }
 
 const EXT_BY_MIME = {
@@ -357,6 +492,7 @@ const EXT_BY_MIME = {
   'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/ogg': 'ogg', 'audio/wav': 'wav',
   'audio/x-wav': 'wav', 'audio/mp4': 'm4a', 'audio/aac': 'aac', 'audio/webm': 'webm',
   'audio/amr': 'amr', 'audio/3gpp': '3gp',
+  'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov', 'video/3gpp': '3gp',
 };
 const MIME_BY_EXT = Object.fromEntries(
   Object.entries(EXT_BY_MIME).map(([mime, ext]) => [ext, mime])
@@ -364,8 +500,8 @@ const MIME_BY_EXT = Object.fromEntries(
 
 async function handleUpload(req, res, user) {
   const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-  if (!contentType.startsWith('image/') && !contentType.startsWith('audio/')) {
-    throw new HttpError(415, 'Only image/* or audio/* uploads are allowed');
+  if (!contentType.startsWith('image/') && !contentType.startsWith('audio/') && !contentType.startsWith('video/')) {
+    throw new HttpError(415, 'Only image/*, audio/* or video/* uploads are allowed');
   }
   const buf = await readBody(req, MAX_UPLOAD);
   if (!buf.length) throw new HttpError(400, 'Empty upload');
@@ -402,6 +538,7 @@ async function createAndBroadcastMessage(chat, sender, { type, body, mediaUrl, r
   const deliveredTo = await broadcastToChat(chat.id, {
     type: 'message:new', chatId: chat.id, message: serialized,
   });
+  const [forSender] = await serializeMessages([msg], sender.id);
   // Delivered tick for the sender when another member is online.
   const othersDelivered = deliveredTo.filter((id) => id !== sender.id);
   if (othersDelivered.length) {
@@ -409,7 +546,7 @@ async function createAndBroadcastMessage(chat, sender, { type, body, mediaUrl, r
       type: 'message:delivered', chatId: chat.id, messageId: msg.id, deliveredTo: othersDelivered,
     });
   }
-  return serialized;
+  return forSender;
 }
 
 async function route(req, res) {
@@ -442,7 +579,7 @@ async function route(req, res) {
   const user = await requireUser(req);
 
   if (method === 'GET' && pathname === '/api/me') {
-    return sendJson(res, 200, { user: publicUser(user) });
+    return sendJson(res, 200, { user: publicUser(user, user.id) });
   }
   if (method === 'PATCH' && pathname === '/api/me') {
     const body = await readJson(req);
@@ -450,23 +587,27 @@ async function route(req, res) {
     if (body.name !== undefined) fields.name = String(body.name).trim() || user.name;
     if (body.about !== undefined) fields.about = String(body.about);
     if (body.photoUrl !== undefined) fields.photoUrl = body.photoUrl ? String(body.photoUrl) : null;
+    if (body.avatarUrl !== undefined) fields.photoUrl = body.avatarUrl ? String(body.avatarUrl) : null;
     if (body.photo_url !== undefined) fields.photoUrl = body.photo_url ? String(body.photo_url) : null;
+    if (body.privacy !== undefined) {
+      fields.privacy = normalizePrivacy(body.privacy, normalizePrivacy(user.privacy || {}));
+    }
     const updated = await store.updateUser(user.id, fields);
-    return sendJson(res, 200, { user: publicUser(updated) });
+    return sendJson(res, 200, { user: publicUser(updated, user.id) });
   }
 
   if (method === 'POST' && pathname === '/api/contacts/discover') {
     const body = await readJson(req);
     const phones = Array.isArray(body.phones) ? body.phones.map(normalizePhone).filter(Boolean) : [];
     const found = await store.findUsersByPhones([...new Set(phones)]);
-    return sendJson(res, 200, { users: found.filter((u) => u.id !== user.id).map(publicUser) });
+    return sendJson(res, 200, { users: found.filter((u) => u.id !== user.id).map((u) => publicUser(u, user.id)) });
   }
 
   if (method === 'GET' && pathname === '/api/users/search') {
     const q = String(url.searchParams.get('q') || '').trim();
     if (!q) return sendJson(res, 200, { users: [] });
     const found = await store.searchUsers(q, user.id);
-    return sendJson(res, 200, { users: found.map(publicUser) });
+    return sendJson(res, 200, { users: found.map((u) => publicUser(u, user.id)) });
   }
 
   if (method === 'POST' && pathname === '/api/upload') return handleUpload(req, res, user);
@@ -529,6 +670,7 @@ async function route(req, res) {
       if (chat) chats.push(await serializeChat(chat, user.id));
     }
     chats.sort((a, b) => {
+      if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1; // pinned first
       const at = a.lastMessage ? a.lastMessage.createdAt : a.createdAt;
       const bt = b.lastMessage ? b.lastMessage.createdAt : b.createdAt;
       return at < bt ? 1 : at > bt ? -1 : 0;
@@ -548,16 +690,236 @@ async function route(req, res) {
     return sendJson(res, 200, { blocked, userId: targetId });
   }
 
+  /* ---- status (24h) ---- */
+  if (method === 'POST' && pathname === '/api/status') {
+    const body = await readJson(req);
+    const type = ['text', 'image', 'video'].includes(body.type) ? body.type : null;
+    if (!type) throw new HttpError(400, "type must be 'text', 'image' or 'video'");
+    const text = body.text != null ? String(body.text).trim() : null;
+    const mediaUrl = body.mediaUrl ? String(body.mediaUrl) : null;
+    const bg = body.bg ? String(body.bg).slice(0, 64) : null;
+    if (type === 'text' && !text) throw new HttpError(400, 'text is required for a text status');
+    if (type !== 'text' && !mediaUrl) throw new HttpError(400, 'mediaUrl is required for an image/video status');
+    if (text && text.length > 1000) throw new HttpError(400, 'Status text is too long (max 1000 chars)');
+    // Optional ttlMs (capped at 24h) — mainly so expiry is testable.
+    const ttlMs = body.ttlMs != null
+      ? Math.max(0, Math.min(Number(body.ttlMs) || 0, STATUS_TTL_MS))
+      : STATUS_TTL_MS;
+    const status = await store.createStatus({
+      userId: user.id, type, text: text || null, mediaUrl, bg,
+      expiresAt: new Date(Date.now() + ttlMs).toISOString(),
+    });
+    const item = publicStatusItem(status);
+    const blockedIds = new Set(await store.listBlockedEitherIds(user.id));
+    for (const onlineId of socketsByUser.keys()) {
+      if (onlineId !== user.id && !blockedIds.has(onlineId)) {
+        sendToUser(onlineId, { type: 'status:new', status: item, user: statusUser(user, onlineId) });
+      }
+    }
+    return sendJson(res, 201, { status: item });
+  }
+
+  if (method === 'GET' && pathname === '/api/status') {
+    const active = await store.listActiveStatuses();
+    const blockedIds = new Set(await store.listBlockedEitherIds(user.id));
+    const visible = active.filter((st) => st.userId === user.id || !blockedIds.has(st.userId));
+    const views = await store.listStatusViewsForStatuses(visible.map((st) => st.id));
+    const viewCountBy = new Map();
+    const viewedByMe = new Set();
+    for (const v of views) {
+      viewCountBy.set(v.statusId, (viewCountBy.get(v.statusId) || 0) + 1);
+      if (v.viewerId === user.id) viewedByMe.add(v.statusId);
+    }
+    const byUser = new Map();
+    for (const st of visible) {
+      if (!byUser.has(st.userId)) byUser.set(st.userId, []);
+      byUser.get(st.userId).push(publicStatusItem(st, {
+        viewCount: viewCountBy.get(st.id) || 0,
+        viewedByMe: st.userId === user.id ? false : viewedByMe.has(st.id),
+      }));
+    }
+    const statuses = [];
+    for (const [ownerId, items] of byUser) {
+      const owner = await store.getUserById(ownerId);
+      if (!owner || owner.isSystem) continue;
+      items.sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1)); // oldest first (play order)
+      statuses.push({ user: statusUser(owner, user.id), items });
+    }
+    // Own status first, then most-recently-updated first.
+    statuses.sort((a, b) => {
+      if (a.user.id === user.id) return -1;
+      if (b.user.id === user.id) return 1;
+      const at = a.items[a.items.length - 1].createdAt;
+      const bt = b.items[b.items.length - 1].createdAt;
+      return at < bt ? 1 : at > bt ? -1 : 0;
+    });
+    return sendJson(res, 200, { statuses });
+  }
+
+  if (seg[0] === 'api' && seg[1] === 'status' && seg[2]) {
+    const statusId = seg[2];
+    const status = await store.getStatus(statusId);
+    if (!status) throw new HttpError(404, 'Status not found');
+    const expired = status.expiresAt <= nowIso();
+
+    if (method === 'POST' && seg[3] === 'view') {
+      if (expired) throw new HttpError(410, 'Status has expired');
+      if (status.userId !== user.id) {
+        if (await store.isBlockedEither(user.id, status.userId)) throw new HttpError(403, 'Blocked');
+        await store.addStatusView(statusId, user.id);
+        const views = await store.listStatusViews(statusId);
+        sendToUser(status.userId, {
+          type: 'status:view', statusId, viewerId: user.id, viewCount: views.length,
+        });
+        return sendJson(res, 200, { ok: true, statusId, viewed: true, viewCount: views.length });
+      }
+      const views = await store.listStatusViews(statusId);
+      return sendJson(res, 200, { ok: true, statusId, viewed: true, viewCount: views.length });
+    }
+
+    if (method === 'GET' && seg[3] === 'viewers') {
+      if (status.userId !== user.id) throw new HttpError(403, 'Only the status owner can see viewers');
+      const views = await store.listStatusViews(statusId);
+      const viewers = [];
+      for (const v of views) {
+        const viewer = await store.getUserById(v.viewerId);
+        if (viewer) viewers.push({ user: publicUser(viewer, user.id), viewedAt: v.viewedAt });
+      }
+      viewers.sort((a, b) => (a.viewedAt < b.viewedAt ? -1 : 1));
+      return sendJson(res, 200, { viewers, viewCount: viewers.length });
+    }
+
+    if (method === 'POST' && seg[3] === 'reply') {
+      if (status.userId === user.id) throw new HttpError(400, 'You cannot reply to your own status');
+      if (expired) throw new HttpError(410, 'Status has expired');
+      const body = await readJson(req);
+      const text = body.text != null ? String(body.text).trim() : '';
+      if (!text) throw new HttpError(400, 'text is required');
+      if (await store.isBlockedEither(user.id, status.userId)) throw new HttpError(403, 'Blocked');
+      const snippet = status.type === 'text'
+        ? `"${String(status.text || '').slice(0, 120)}"`
+        : `(${status.type} status${status.text ? `: ${String(status.text).slice(0, 80)}` : ''})`;
+      const chat = await ensureDm(user.id, status.userId);
+      const message = await createAndBroadcastMessage(chat, user, {
+        type: 'text',
+        body: `↩ Replied to your status: ${snippet}\n\n${text}`,
+        mediaUrl: null,
+        replyToId: null,
+      });
+      return sendJson(res, 201, { message, chatId: chat.id, statusId });
+    }
+
+    if (method === 'DELETE' && !seg[3]) {
+      if (status.userId !== user.id) throw new HttpError(403, 'Only the status owner can delete it');
+      await store.deleteStatus(statusId);
+      broadcastAll({ type: 'status:delete', statusId, userId: user.id }, user.id);
+      return sendJson(res, 200, { ok: true, statusId });
+    }
+  }
+
+  /* ---- broadcast lists ---- */
+  if (method === 'POST' && pathname === '/api/broadcasts') {
+    const body = await readJson(req);
+    const name = String(body.name || '').trim();
+    if (!name) throw new HttpError(400, 'Broadcast list name is required');
+    const rawIds = Array.isArray(body.memberIds) ? [...new Set(body.memberIds)] : [];
+    const memberIds = [];
+    for (const id of rawIds) {
+      if (id === user.id) continue;
+      if (await store.getUserById(id)) memberIds.push(id);
+    }
+    if (!memberIds.length) throw new HttpError(400, 'memberIds must include at least one existing user');
+    if (memberIds.length > 256) throw new HttpError(400, 'Broadcast list is too large (max 256)');
+    const broadcast = await store.createBroadcast({ ownerId: user.id, name, memberIds });
+    return sendJson(res, 201, { broadcast: await serializeBroadcast(broadcast, user.id) });
+  }
+
+  if (method === 'GET' && pathname === '/api/broadcasts') {
+    const lists = await store.listBroadcasts(user.id);
+    const broadcasts = [];
+    for (const b of lists) broadcasts.push(await serializeBroadcast(b, user.id));
+    return sendJson(res, 200, { broadcasts });
+  }
+
+  if (seg[0] === 'api' && seg[1] === 'broadcasts' && seg[2]) {
+    const broadcast = await store.getBroadcast(seg[2]);
+    // Owner-only: other users' lists are invisible (404, not 403).
+    if (!broadcast || broadcast.ownerId !== user.id) throw new HttpError(404, 'Broadcast list not found');
+
+    if (method === 'DELETE' && !seg[3]) {
+      await store.deleteBroadcast(broadcast.id);
+      return sendJson(res, 200, { ok: true, broadcastId: broadcast.id });
+    }
+
+    if (method === 'POST' && seg[3] === 'send') {
+      const body = await readJson(req);
+      const text = body.text != null ? String(body.text) : (body.body != null ? String(body.body) : '');
+      if (!text.trim()) throw new HttpError(400, 'text is required');
+      let sent = 0;
+      const chatIds = [];
+      for (const memberId of broadcast.memberIds) {
+        const member = await store.getUserById(memberId);
+        if (!member) continue;
+        if (await store.isBlockedEither(user.id, memberId)) continue;
+        const chat = await ensureDm(user.id, memberId);
+        await createAndBroadcastMessage(chat, user, {
+          type: 'text', body: text, mediaUrl: null, replyToId: null,
+        });
+        sent++;
+        chatIds.push(chat.id);
+      }
+      return sendJson(res, 200, { sent, chatIds, broadcastId: broadcast.id });
+    }
+  }
+
+  /* ---- starred messages ---- */
+  if (method === 'GET' && pathname === '/api/starred') {
+    const entries = await store.listStarred(user.id);
+    const starred = [];
+    for (const entry of entries) {
+      const message = await store.getMessage(entry.messageId);
+      if (!message || message.deleted) continue;
+      const [serialized] = await serializeMessages([message], user.id);
+      const chat = await store.getChat(message.chatId);
+      const sender = await store.getUserById(message.senderId);
+      starred.push({
+        ...serialized,
+        starred: true,
+        starredAt: entry.createdAt,
+        chat: chat ? { id: chat.id, type: chat.type, name: chat.name || null } : null,
+        sender: sender ? publicUser(sender, user.id) : null,
+      });
+    }
+    return sendJson(res, 200, { starred });
+  }
+
   /* ---- per-chat routes ---- */
   if (seg[0] === 'api' && seg[1] === 'chats' && seg[2]) {
     const chatId = seg[2];
+
+    if (method === 'GET' && !seg[3]) {
+      const { chat } = await requireMember(chatId, user.id);
+      return sendJson(res, 200, { chat: await serializeChat(chat, user.id) });
+    }
+
+    if (method === 'POST' && seg[3] === 'pin') {
+      const { member } = await requireMember(chatId, user.id);
+      const body = await readJson(req).catch(() => ({}));
+      const pinned = body && body.pinned !== undefined ? !!body.pinned : !member.pinned;
+      await store.setMemberState(chatId, user.id, { pinned });
+      return sendJson(res, 200, { pinned, chatId });
+    }
 
     if (method === 'GET' && seg[3] === 'messages') {
       await requireMember(chatId, user.id);
       const limit = Math.min(parseInt(url.searchParams.get('limit') || '100', 10) || 100, 500);
       const before = url.searchParams.get('before') || null;
       const messages = await store.listMessages(chatId, { limit, before });
-      return sendJson(res, 200, { messages: await serializeMessages(messages) });
+      const pinnedMessage = await store.getPinnedMessage(chatId);
+      return sendJson(res, 200, {
+        messages: await serializeMessages(messages, user.id),
+        pinnedMessageId: pinnedMessage ? pinnedMessage.id : null,
+      });
     }
 
     if (method === 'POST' && seg[3] === 'messages') {
@@ -610,8 +972,12 @@ async function route(req, res) {
       const fields = {};
       if (body.archived !== undefined) fields.archived = !!body.archived;
       if (body.muted !== undefined) fields.muted = !!body.muted;
+      if (body.pinned !== undefined) fields.pinned = !!body.pinned;
       const member = await store.setMemberState(chatId, user.id, fields);
-      return sendJson(res, 200, { ok: true, chatId, archived: !!member.archived, muted: !!member.muted });
+      return sendJson(res, 200, {
+        ok: true, chatId,
+        archived: !!member.archived, muted: !!member.muted, pinned: !!member.pinned,
+      });
     }
   }
 
@@ -641,6 +1007,33 @@ async function route(req, res) {
         type: 'message:delete', chatId: message.chatId, messageId, message: serialized,
       });
       return sendJson(res, 200, { ok: true, messageId, message: serialized });
+    }
+
+    if (method === 'POST' && seg[3] === 'star') {
+      await requireMember(message.chatId, user.id);
+      const starred = await store.toggleStar(user.id, messageId);
+      return sendJson(res, 200, { starred, messageId, chatId: message.chatId });
+    }
+
+    if (method === 'POST' && seg[3] === 'pin') {
+      const { chat, member } = await requireMember(message.chatId, user.id);
+      if (chat.type === 'channel' && !['owner', 'admin'].includes(member.role)) {
+        throw new HttpError(403, 'Only channel admins can pin messages');
+      }
+      const body = await readJson(req).catch(() => ({}));
+      const pinned = body && body.pinned !== undefined ? !!body.pinned : !message.pinned;
+      const updated = await store.updateMessage(messageId, { pinned });
+      const [serialized] = await serializeMessages([updated], user.id);
+      const pinnedMessage = await store.getPinnedMessage(message.chatId);
+      await broadcastToChat(message.chatId, {
+        type: 'message:pin', chatId: message.chatId, messageId, pinned,
+        pinnedMessageId: pinnedMessage ? pinnedMessage.id : null, message: serialized,
+      });
+      return sendJson(res, 200, {
+        pinned, messageId, chatId: message.chatId,
+        pinnedMessageId: pinnedMessage ? pinnedMessage.id : null,
+        message: serialized,
+      });
     }
 
     if (method === 'POST' && seg[3] === 'react') {
@@ -691,7 +1084,7 @@ wss.on('connection', async (ws, req) => {
   socketsByUser.get(userId).add(ws);
 
   ws.send(JSON.stringify({ type: 'connected', userId }));
-  if (wasOffline) {
+  if (wasOffline && normalizePrivacy(user.privacy || {}).lastSeen !== 'nobody') {
     broadcastAll({ type: 'presence', userId, online: true, lastSeenAt: null }, userId);
   }
 
@@ -725,8 +1118,12 @@ wss.on('connection', async (ws, req) => {
       if (set.size === 0) {
         socketsByUser.delete(userId);
         const lastSeenAt = nowIso();
-        await store.updateUser(userId, { lastSeenAt }).catch(() => {});
-        broadcastAll({ type: 'presence', userId, online: false, lastSeenAt });
+        const fresh = await store.updateUser(userId, { lastSeenAt }).catch(() => null);
+        const hideLastSeen = fresh && normalizePrivacy(fresh.privacy || {}).lastSeen === 'nobody';
+        broadcastAll({
+          type: 'presence', userId, online: false,
+          lastSeenAt: hideLastSeen ? null : lastSeenAt,
+        });
       }
     }
   });

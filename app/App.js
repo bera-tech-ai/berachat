@@ -1,72 +1,114 @@
-// BeraChat — WhatsApp-style messaging, own branding. Plain JS, state-based navigation.
+// BeraChat — own branding, WhatsApp-Android-scale layout (dp/sp measurements
+// matched to current WhatsApp Android: 49dp avatars, 72dp rows, 17sp names,
+// 14sp previews, 16sp bubbles, pill composer, bottom nav with pill indicator).
+// System font only (Roboto on Android) — no custom fontFamily anywhere.
+// Plain JS, state-based navigation. Server contract: existing REST/WS plus
+// status / broadcasts / star / pin / privacy endpoints, all handled
+// gracefully when a field or endpoint is missing.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, FlatList, Image, KeyboardAvoidingView, Modal,
-  Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View,
+  ActivityIndicator, Alert, Animated, BackHandler, FlatList, Image,
+  KeyboardAvoidingView, Modal, PanResponder, Platform, Pressable,
+  ScrollView, Share, StatusBar as RNStatusBar, StyleSheet, Switch, Text,
+  TextInput, View,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
-import { Share } from 'react-native';
+import * as Contacts from 'expo-contacts';
+import * as Clipboard from 'expo-clipboard';
+import { useVideoPlayer, VideoView } from 'expo-video';
 import { AudioModule, RecordingPresets, setAudioModeAsync, useAudioPlayer, useAudioRecorder } from 'expo-audio';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 
+/* ---------------- palette (WhatsApp dark, exact) ---------------- */
 const C = {
-  header: '#075E54', surface: '#111B21', accent: '#25D366', out: '#005C4B',
-  inc: '#202C33', bg: '#0B141A', text: '#E9EDEF', muted: '#8696A0',
-  divider: '#222D34', input: '#2A3942', blue: '#53BDEB', danger: '#F15C6D',
+  bg: '#0B141A', surface: '#111B21', header: '#111B21', raised: '#1F2C34',
+  input: '#1F2C34', accent: '#00A884', accentDim: '#008069', out: '#005C4B',
+  inc: '#1F2C34', text: '#E9EDEF', muted: '#8696A0', divider: 'rgba(134,150,160,0.15)',
+  blue: '#53BDEB', danger: '#F15C6D', tick: 'rgba(233,237,239,0.6)',
+  chip: '#1F2C34', chipActive: '#0A332C', pillNav: '#1F2C34',
 };
 const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b';
 const LEGACY_SERVERS = ['https://berachat-beratech.manus.space'];
-const REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '🙏'];
+const REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
+const EMOJIS = ['😀','😂','🤣','😊','😍','😘','😎','🤔','😴','😭','😡','🥳','👍','👏','🙏','💪','🔥','❤️','💯','🎉','😅','😉','🙂','🙃','😇','🤩','😋','🤨','😐','😬','🥺','😱','🤯','🥰','🥱','🤝','👋','✌️','🤞','👌','🙌','💔','💙','💚','⭐','🌟','☀️','🌙','⚽','🎵','🍔','☕'];
+const STATUS_COLORS = ['#00A884', '#7C4DFF', '#E91E63', '#FF7043', '#1E88E5', '#00897B', '#5E35B1', '#C62828', '#2E7D32', '#111B21'];
+const TOP_INSET = Platform.OS === 'android' ? (RNStatusBar.currentHeight || 24) : 47;
 
-// ---------- helpers ----------
+/* ---------------- helpers ---------------- */
 const trimSlash = (s) => (s || '').trim().replace(/\/+$/, '');
 const asArray = (data, keys) => {
   if (Array.isArray(data)) return data;
   for (const k of keys) if (Array.isArray(data?.[k])) return data[k];
   return [];
 };
+const uid = (u) => u?.id ?? u?.userId;
+const userAvatar = (u) => u?.photoUrl || u?.avatarUrl || u?.avatar || null;
+const memberUser = (m) => m?.user || m;
+function chatPeer(chat, me) {
+  if (!chat) return null;
+  if (chat.peer) return chat.peer;
+  if (chat.otherUser) return chat.otherUser;
+  const other = (chat.members || []).map(memberUser).find((u) => uid(u) !== me?.id);
+  return chat.type === 'dm' ? other || null : null;
+}
+function chatTitle(chat, me) {
+  if (!chat) return '';
+  if (chat.type === 'saved') return chat.name || 'Saved Messages';
+  if (chat.type === 'dm') { const p = chatPeer(chat, me); return p?.name || p?.username || chat.name || 'Chat'; }
+  return chat.name || 'Chat';
+}
+function chatAvatar(chat, me) {
+  if (chat?.type === 'dm') return userAvatar(chatPeer(chat, me));
+  return chat?.photoUrl || chat?.avatarUrl || chat?.iconUrl || null;
+}
+function senderOf(msg, chat) {
+  if (msg?.sender) return msg.sender;
+  const m = (chat?.members || []).map(memberUser).find((u) => uid(u) === msg?.senderId);
+  return m || null;
+}
 function fmtTime(ts) {
   if (!ts) return '';
   const d = new Date(ts), now = new Date();
-  const hm = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  if (d.toDateString() === now.toDateString()) return hm;
+  if (d.toDateString() === now.toDateString()) return fmtClock(ts);
   const y = new Date(now); y.setDate(now.getDate() - 1);
   if (d.toDateString() === y.toDateString()) return 'Yesterday';
+  if (now - d < 7 * 864e5) return d.toLocaleDateString([], { weekday: 'long' });
   return d.toLocaleDateString([], { day: '2-digit', month: '2-digit', year: '2-digit' });
 }
-const fmtClock = (ts) => (ts ? new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '');
-function chatTitle(chat, me) {
-  if (!chat) return '';
-  if (chat.name) return chat.name;
-  if (chat.otherUser) return chat.otherUser.name || chat.otherUser.username || 'Chat';
-  const other = (chat.members || []).find((m) => (m.id || m.userId) !== me?.id);
-  const u = other?.user || other;
-  return u?.name || u?.username || 'Chat';
+const fmtClock = (ts) => (ts ? new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).toLowerCase() : '');
+function fmtDayLabel(ts) {
+  const d = new Date(ts), now = new Date();
+  if (d.toDateString() === now.toDateString()) return 'Today';
+  const y = new Date(now); y.setDate(now.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return 'Yesterday';
+  return d.toLocaleDateString([], { day: 'numeric', month: 'long', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' });
 }
-function lastPreview(chat) {
-  const m = chat.lastMessage;
-  if (!m) return chat.description || '';
+function fmtLastSeen(ts) {
+  if (!ts) return '';
+  const d = new Date(ts), now = new Date();
+  if (d.toDateString() === now.toDateString()) return `last seen today at ${fmtClock(ts)}`;
+  const y = new Date(now); y.setDate(now.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return `last seen yesterday at ${fmtClock(ts)}`;
+  return `last seen ${d.toLocaleDateString([], { day: '2-digit', month: '2-digit', year: '2-digit' })} at ${fmtClock(ts)}`;
+}
+function msgPreview(m, me) {
+  if (!m) return '';
   if (m.deleted) return 'This message was deleted';
-  if (m.type === 'image') return '📷 Photo';
+  if (m.type === 'image') return m.body ? `📷 ${m.body}` : '📷 Photo';
   if (m.type === 'audio') return '🎤 Voice message';
+  if (m.type === 'video') return '🎥 Video';
   return m.body || '';
 }
-const AV_COLORS = ['#00A884', '#7C4DFF', '#FF7043', '#29B6F6', '#EC407A', '#9CCC65', '#FFCA28', '#26A69A'];
-function Avatar({ name, size = 48, uri }) {
-  if (uri) return <Image source={{ uri }} style={{ width: size, height: size, borderRadius: size / 2 }} />;
-  const label = (name || '?').trim();
-  const initials = label.split(/\s+/).slice(0, 2).map((w) => w[0]?.toUpperCase()).join('') || '?';
-  let h = 0; for (const ch of label) h = (h * 31 + ch.charCodeAt(0)) % AV_COLORS.length;
-  return (
-    <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: AV_COLORS[h], alignItems: 'center', justifyContent: 'center' }}>
-      <Text style={{ color: '#fff', fontWeight: '700', fontSize: size * 0.38 }}>{initials}</Text>
-    </View>
-  );
-}
+const AV_COLORS = ['#00A884', '#7C4DFF', '#FF7043', '#29B6F6', '#EC407A', '#9CCC65', '#FFCA28', '#26A69A', '#5C6BC0', '#EF5350'];
+const nameColor = (name) => {
+  let h = 0; const s = String(name || '?');
+  for (const ch of s) h = (h * 31 + ch.charCodeAt(0)) % AV_COLORS.length;
+  return AV_COLORS[h];
+};
 
-// ---------- API ----------
+/* ---------------- API ---------------- */
 function makeApi(server, token) {
   const base = trimSlash(server);
   async function req(method, path, body) {
@@ -82,7 +124,7 @@ function makeApi(server, token) {
   return {
     get: (p) => req('GET', p), post: (p, b) => req('POST', p, b ?? {}),
     patch: (p, b) => req('PATCH', p, b), del: (p) => req('DELETE', p),
-    abs: (url) => (!url ? url : url.startsWith('http') ? url : base + (url.startsWith('/') ? url : '/' + url)),
+    abs: (url) => (!url ? url : url.startsWith('http') || url.startsWith('file:') ? url : base + (url.startsWith('/') ? url : '/' + url)),
     async upload(uri, mime) {
       const blob = await (await fetch(uri)).blob();
       const res = await fetch(base + '/api/upload', {
@@ -91,13 +133,198 @@ function makeApi(server, token) {
         body: blob,
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.url) throw new Error(data.error || `Upload failed (${res.status})`);
-      return data.url;
+      if (!res.ok || !(data.url || data.mediaUrl)) throw new Error(data.error || `Upload failed (${res.status})`);
+      return data.url || data.mediaUrl;
     },
   };
 }
 
-// ---------- Auth ----------
+/* ---------------- shared UI ---------------- */
+function Avatar({ name, size = 49, uri, icon }) {
+  if (uri) return <Image source={{ uri }} style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: C.raised }} />;
+  const label = (name || '?').trim();
+  const initials = label.split(/\s+/).slice(0, 2).map((w) => w[0]?.toUpperCase()).join('') || '?';
+  return (
+    <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: nameColor(label), alignItems: 'center', justifyContent: 'center' }}>
+      {icon
+        ? <Ionicons name={icon} size={size * 0.5} color="#fff" />
+        : <Text style={{ color: '#fff', fontWeight: '600', fontSize: size * 0.36 }}>{initials}</Text>}
+    </View>
+  );
+}
+
+/* Segmented status ring: green = unviewed, grey = viewed. Gaps are punched
+   with background-coloured dots at each segment boundary. */
+function RingAvatar({ name, uri, size = 49, segments = 1, viewed = false, ringBg = C.bg }) {
+  const outer = size + 8;
+  const gaps = [];
+  if (segments > 1) {
+    for (let i = 0; i < segments; i++) {
+      const a = (i / segments) * Math.PI * 2 - Math.PI / 2;
+      const r = outer / 2 - 1.5;
+      gaps.push(
+        <View key={i} style={{
+          position: 'absolute', width: 4, height: 4, borderRadius: 2, backgroundColor: ringBg,
+          left: outer / 2 + Math.cos(a) * r - 2, top: outer / 2 + Math.sin(a) * r - 2,
+        }} />,
+      );
+    }
+  }
+  return (
+    <View style={{ width: outer, height: outer, alignItems: 'center', justifyContent: 'center' }}>
+      <View style={{
+        position: 'absolute', width: outer, height: outer, borderRadius: outer / 2,
+        borderWidth: 2.5, borderColor: viewed ? 'rgba(134,150,160,0.55)' : C.accent,
+      }} />
+      {gaps}
+      <Avatar name={name} uri={uri} size={size} />
+    </View>
+  );
+}
+
+function IconBtn({ name, size = 24, color = C.text, onPress, style, lib }) {
+  const Icon = lib === 'mci' ? MaterialCommunityIcons : Ionicons;
+  return (
+    <Pressable onPress={onPress} hitSlop={6} style={[{ width: 40, height: 40, alignItems: 'center', justifyContent: 'center' }, style]}
+      android_ripple={{ color: 'rgba(233,237,239,0.12)', borderless: true, radius: 20 }}>
+      <Icon name={name} size={size} color={color} />
+    </Pressable>
+  );
+}
+
+/* Sub-screen header: back arrow, 19sp title, 13sp subtitle, right icons. */
+function ScreenHeader({ title, subtitle, onBack, right, onTitlePress, avatar }) {
+  return (
+    <View style={s.screenHeader}>
+      {onBack && <IconBtn name="arrow-back" onPress={onBack} style={{ marginLeft: -6, marginRight: 2 }} />}
+      <Pressable style={{ flex: 1, flexDirection: 'row', alignItems: 'center' }} onPress={onTitlePress} disabled={!onTitlePress}>
+        {avatar}
+        <View style={{ flex: 1, marginLeft: avatar ? 10 : 0 }}>
+          <Text style={s.screenTitle} numberOfLines={1}>{title}</Text>
+          {!!subtitle && <Text style={s.screenSub} numberOfLines={1}>{subtitle}</Text>}
+        </View>
+      </Pressable>
+      {right}
+    </View>
+  );
+}
+
+/* Main tab header: 22sp semibold title, camera / search / menu (24dp). */
+function MainHeader({ title, onCamera, onSearch, onMenu, right }) {
+  return (
+    <View style={s.mainHeader}>
+      <Text style={s.mainTitle}>{title}</Text>
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        {right}
+        {onCamera && <IconBtn name="camera-outline" onPress={onCamera} />}
+        {onSearch && <IconBtn name="search" onPress={onSearch} />}
+        {onMenu && <IconBtn name="ellipsis-vertical" onPress={onMenu} />}
+      </View>
+    </View>
+  );
+}
+
+function SearchPill({ value, onChangeText, placeholder = 'Search', autoFocus, inputRef }) {
+  return (
+    <View style={s.searchPill}>
+      <Ionicons name="search" size={20} color={C.muted} />
+      <TextInput
+        ref={inputRef}
+        style={s.searchInput} placeholder={placeholder} placeholderTextColor={C.muted}
+        value={value} onChangeText={onChangeText} autoFocus={autoFocus}
+        returnKeyType="search" autoCorrect={false}
+      />
+      {!!value && <IconBtn name="close" size={20} color={C.muted} onPress={() => onChangeText('')} style={{ width: 32, height: 32 }} />}
+    </View>
+  );
+}
+
+function SectionLabel({ children, style }) {
+  return <Text style={[s.sectionLabel, style]}>{children}</Text>;
+}
+
+function EmptyState({ icon, lib, title, hint }) {
+  const Icon = lib === 'mci' ? MaterialCommunityIcons : Ionicons;
+  return (
+    <View style={s.empty}>
+      {icon && <Icon name={icon} size={56} color={C.muted} />}
+      <Text style={s.emptyTitle}>{title}</Text>
+      {!!hint && <Text style={s.hintCenter}>{hint}</Text>}
+    </View>
+  );
+}
+
+/* Dropdown menu anchored top-right (WhatsApp ⋮ style). */
+function MenuModal({ visible, onClose, items }) {
+  return (
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+      <Pressable style={{ flex: 1 }} onPress={onClose}>
+        <View style={s.menuCard}>
+          {items.map((it) => (
+            <Pressable key={it.label} style={s.menuRow}
+              onPress={() => { onClose(); it.onPress?.(); }}
+              android_ripple={{ color: 'rgba(233,237,239,0.08)' }}>
+              <Text style={[s.menuText, it.danger && { color: C.danger }]}>{it.label}</Text>
+            </Pressable>
+          ))}
+        </View>
+      </Pressable>
+    </Modal>
+  );
+}
+
+function Fab({ icon, lib, onPress, secondary }) {
+  const Icon = lib === 'mci' ? MaterialCommunityIcons : Ionicons;
+  return (
+    <Pressable onPress={onPress} style={[s.fab, secondary && s.fabSecondary]}
+      android_ripple={{ color: 'rgba(11,20,26,0.25)', borderless: false }}>
+      <Icon name={icon} size={secondary ? 22 : 24} color={secondary ? C.accent : '#0B141A'} />
+    </Pressable>
+  );
+}
+
+function Ticks({ status, size = 12 }) {
+  if (status === 'read') return <Text style={{ color: C.blue, fontSize: size, fontWeight: '700', letterSpacing: -2 }}>✓✓</Text>;
+  if (status === 'delivered') return <Text style={{ color: C.tick, fontSize: size, fontWeight: '700', letterSpacing: -2 }}>✓✓</Text>;
+  return <Text style={{ color: C.tick, fontSize: size, fontWeight: '700' }}>✓</Text>;
+}
+
+function useUserSearch(api) {
+  const [q, setQ] = useState('');
+  const [results, setResults] = useState([]);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (q.trim().length < 2) { setResults([]); return undefined; }
+    const t = setTimeout(async () => {
+      setBusy(true);
+      try { setResults(asArray(await api.get(`/api/users/search?q=${encodeURIComponent(q.trim())}`), ['users', 'results'])); }
+      catch { setResults([]); } finally { setBusy(false); }
+    }, 320);
+    return () => clearTimeout(t);
+  }, [q, api]);
+  return { q, setQ, results, busy };
+}
+
+function UserRow({ user, api, selected, onPress, subtitle, right }) {
+  const name = user.name || user.username;
+  return (
+    <Pressable style={s.row} onPress={onPress} android_ripple={{ color: 'rgba(233,237,239,0.06)' }}>
+      <Avatar name={name} size={49} uri={api ? api.abs(userAvatar(user)) : userAvatar(user)} />
+      <View style={s.rowBody}>
+        <Text style={s.rowTitle} numberOfLines={1}>{name}</Text>
+        <Text style={s.rowPreview} numberOfLines={1}>
+          {subtitle || `@${user.username}${user.about ? ' · ' + user.about : ''}`}
+        </Text>
+      </View>
+      {right}
+      {selected !== undefined && (
+        <Ionicons name={selected ? 'checkmark-circle' : 'ellipse-outline'} size={26} color={selected ? C.accent : C.muted} />
+      )}
+    </Pressable>
+  );
+}
+
+/* ---------------- Auth ---------------- */
 function AuthScreen({ server, setServer, onAuthed }) {
   const [mode, setMode] = useState('login');
   const [username, setUsername] = useState('');
@@ -123,7 +350,9 @@ function AuthScreen({ server, setServer, onAuthed }) {
 
   return (
     <ScrollView contentContainerStyle={s.authWrap} keyboardShouldPersistTaps="handled">
-      <Pressable onLongPress={() => setShowServer(!showServer)} delayLongPress={800}><View style={s.logoBubble}><Text style={s.logoB}>B</Text></View></Pressable>
+      <Pressable onLongPress={() => setShowServer(!showServer)} delayLongPress={800}>
+        <View style={s.logoBubble}><Text style={s.logoB}>B</Text></View>
+      </Pressable>
       <Text style={s.appName}>BeraChat</Text>
       <Text style={s.authSub}>{mode === 'login' ? 'Welcome back' : 'Create your account'}</Text>
       {mode === 'register' && (
@@ -135,13 +364,13 @@ function AuthScreen({ server, setServer, onAuthed }) {
       )}
       <TextInput style={s.field} placeholder="Password" placeholderTextColor={C.muted} value={password} onChangeText={setPassword} secureTextEntry />
       <Pressable style={s.primaryBtn} onPress={submit} disabled={busy}>
-        {busy ? <ActivityIndicator color="#0B141A" /> : <Text style={s.primaryBtnText}>{mode === 'login' ? 'Log in' : 'Register'}</Text>}
+        {busy ? <ActivityIndicator color="#fff" /> : <Text style={s.primaryBtnText}>{mode === 'login' ? 'Log in' : 'Register'}</Text>}
       </Pressable>
-      <Pressable onPress={() => setMode(mode === 'login' ? 'register' : 'login')}>
-        <Text style={s.link}>{mode === 'login' ? "New here? Create an account" : 'Already have an account? Log in'}</Text>
+      <Pressable onPress={() => setMode(mode === 'login' ? 'register' : 'login')} hitSlop={8}>
+        <Text style={s.link}>{mode === 'login' ? 'New here? Create an account' : 'Already have an account? Log in'}</Text>
       </Pressable>
       {showServer && (
-        <View style={{ width: '100%' }}>
+        <View style={{ width: '100%', marginTop: 20 }}>
           <Text style={s.hint}>BeraChat server URL (saved on this phone):</Text>
           <TextInput style={s.field} value={server} onChangeText={setServer} autoCapitalize="none" autoCorrect={false} placeholder={DEFAULT_SERVER} placeholderTextColor={C.muted} />
         </View>
@@ -150,43 +379,41 @@ function AuthScreen({ server, setServer, onAuthed }) {
   );
 }
 
-// ---------- Chat list / tabs ----------
-function Header({ title, subtitle, onBack, right }) {
-  return (
-    <View style={s.header}>
-      {onBack && (
-        <Pressable onPress={onBack} hitSlop={10} style={{ marginRight: 4 }}>
-          <Ionicons name="arrow-back" size={24} color={C.text} />
-        </Pressable>
-      )}
-      <View style={{ flex: 1 }}>
-        <Text style={s.headerTitle} numberOfLines={1}>{title}</Text>
-        {!!subtitle && <Text style={s.headerSub} numberOfLines={1}>{subtitle}</Text>}
-      </View>
-      {right}
-    </View>
-  );
-}
-
-function ChatRow({ chat, me, typing, onPress }) {
+/* ---------------- Chat list ---------------- */
+function ChatRow({ chat, ctx, onPress, onLongPress }) {
+  const { me, api, typingChats, pinnedIds } = ctx;
   const title = chatTitle(chat, me);
   const unread = chat.unreadCount || 0;
+  const typing = !!typingChats[chat.id];
+  const pinned = chat.pinned || pinnedIds.includes(String(chat.id));
+  const last = chat.lastMessage;
+  const mine = last && last.senderId === me.id;
+  const senderFirst = (senderOf(last, chat)?.name || '').split(' ')[0];
+  const senderPrefix = chat.type === 'group' && last
+    ? (mine ? 'You: ' : senderFirst ? `${senderFirst}: ` : '') : '';
   return (
-    <Pressable style={s.row} onPress={onPress}>
-      <Avatar name={title} uri={chat.avatarUrl || chat.otherUser?.avatarUrl} />
-      <View style={{ flex: 1, marginLeft: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: C.divider, paddingBottom: 12 }}>
+    <Pressable style={s.row} onPress={onPress} onLongPress={onLongPress} delayLongPress={350}
+      android_ripple={{ color: 'rgba(233,237,239,0.06)' }}>
+      <Avatar
+        name={title} size={49} uri={api.abs(chatAvatar(chat, me))}
+        icon={chat.type === 'saved' ? 'bookmark' : chat.type === 'channel' ? 'megaphone' : chat.type === 'group' ? 'people' : undefined}
+      />
+      <View style={[s.rowBody, s.rowDivider]}>
         <View style={s.rowTop}>
-          <Text style={s.rowTitle} numberOfLines={1}>
-            {chat.type === 'group' ? '👥 ' : chat.type === 'channel' ? '📣 ' : ''}{title}
-          </Text>
-          <Text style={[s.rowTime, unread > 0 && { color: C.accent, fontWeight: '700' }]}>
-            {fmtTime(chat.lastMessage?.createdAt || chat.updatedAt)}
+          <Text style={s.rowTitle} numberOfLines={1}>{title}</Text>
+          <Text style={[s.rowTime, unread > 0 && { color: C.accent, fontWeight: '600' }]}>
+            {fmtTime(last?.createdAt || chat.updatedAt || chat.createdAt)}
           </Text>
         </View>
-        <View style={s.rowTop}>
-          <Text style={[s.rowPreview, typing && { color: C.accent }]} numberOfLines={1}>
-            {typing ? 'typing…' : lastPreview(chat)}
-          </Text>
+        <View style={[s.rowTop, { marginTop: 2 }]}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, gap: 4 }}>
+            {mine && last && !last.deleted && <Ticks status={last.status || 'delivered'} />}
+            <Text style={[s.rowPreview, typing && { color: C.accent }, unread > 0 && { color: C.text }]} numberOfLines={1}>
+              {typing ? 'typing…' : senderPrefix + (last ? msgPreview(last, me) : chat.description || '')}
+            </Text>
+          </View>
+          {chat.muted && <Ionicons name="volume-mute" size={16} color={C.muted} />}
+          {pinned && <MaterialCommunityIcons name="pin" size={16} color={C.muted} style={{ transform: [{ rotate: '45deg' }] }} />}
           {unread > 0 && (
             <View style={s.badge}><Text style={s.badgeText}>{unread > 99 ? '99+' : unread}</Text></View>
           )}
@@ -196,167 +423,1475 @@ function ChatRow({ chat, me, typing, onPress }) {
   );
 }
 
-function HomeScreen({ api, me, chats, typingChats, onOpenChat, onNavigate, onRefresh, refreshing }) {
-  const [tab, setTab] = useState('chats');
+const CHAT_FILTERS = [['all', 'All'], ['unread', 'Unread'], ['groups', 'Groups'], ['channels', 'Channels']];
+
+function ChatsTab({ ctx }) {
+  const { chats, me, api, openChat, push, refreshChats, refreshing, setTab } = ctx;
+  const [filter, setFilter] = useState('all');
   const [query, setQuery] = useState('');
-  const list = chats.filter((c) => (tab === 'channels' ? c.type === 'channel' : c.type !== 'channel'))
-    .filter((c) => !query || chatTitle(c, me).toLowerCase().includes(query.toLowerCase()));
+  const [menu, setMenu] = useState(false);
+  const [msgResults, setMsgResults] = useState([]);
+  const [rowMenu, setRowMenu] = useState(null);
+  const searchRef = useRef(null);
+
+  // Message search: try the search endpoints, stay silent if not built yet.
+  useEffect(() => {
+    const q = query.trim();
+    if (q.length < 2) { setMsgResults([]); return undefined; }
+    const t = setTimeout(async () => {
+      for (const path of [`/api/search/messages?q=${encodeURIComponent(q)}`, `/api/search?q=${encodeURIComponent(q)}`]) {
+        try {
+          const data = await api.get(path);
+          const found = asArray(data, ['messages', 'results']);
+          if (found.length) { setMsgResults(found); return; }
+        } catch { /* endpoint may not exist yet */ }
+      }
+      setMsgResults([]);
+    }, 400);
+    return () => clearTimeout(t);
+  }, [query, api]);
+
+  const q = query.trim().toLowerCase();
+  const list = chats
+    .filter((c) => !c.archived)
+    .filter((c) => filter === 'all' ? true
+      : filter === 'unread' ? (c.unreadCount || 0) > 0
+      : filter === 'groups' ? c.type === 'group'
+      : c.type === 'channel')
+    .filter((c) => !q || chatTitle(c, me).toLowerCase().includes(q)
+      || (c.lastMessage?.body || '').toLowerCase().includes(q))
+    .slice()
+    .sort((a, b) => {
+      const pa = a.pinned || ctx.pinnedIds.includes(String(a.id)) ? 1 : 0;
+      const pb = b.pinned || ctx.pinnedIds.includes(String(b.id)) ? 1 : 0;
+      return pb - pa;
+    });
 
   return (
     <View style={{ flex: 1 }}>
-      <Header
+      <MainHeader
         title="BeraChat"
-        right={(
-          <View style={{ flexDirection: 'row', gap: 18 }}>
-            <Pressable onPress={() => onNavigate('contacts')} hitSlop={8}><Ionicons name="people-outline" size={23} color={C.text} /></Pressable>
-            <Pressable onPress={() => onNavigate('profile')} hitSlop={8}><Ionicons name="ellipsis-vertical" size={22} color={C.text} /></Pressable>
-          </View>
-        )}
+        onCamera={() => ctx.postStatusFromCamera()}
+        onSearch={() => searchRef.current?.focus()}
+        onMenu={() => setMenu(true)}
       />
-      <View style={s.tabs}>
-        {[['chats', 'Chats'], ['channels', 'Channels'], ['status', 'Status'], ['calls', 'Calls']].map(([key, label]) => (
-          <Pressable key={key} style={[s.tab, tab === key && s.tabActive]} onPress={() => setTab(key)}>
-            <Text style={[s.tabText, tab === key && { color: C.accent }]}>{label}</Text>
+      <View style={{ paddingHorizontal: 12 }}>
+        <SearchPill value={query} onChangeText={setQuery} placeholder="Ask Bera AI or Search" inputRef={searchRef} />
+      </View>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}
+        contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 8, gap: 8 }}>
+        {CHAT_FILTERS.map(([key, label]) => (
+          <Pressable key={key} onPress={() => setFilter(key)}
+            style={[s.chip, filter === key && s.chipActive]}>
+            <Text style={[s.chipText, filter === key && { color: '#D9FDD3' }]}>{label}</Text>
           </Pressable>
         ))}
-      </View>
-      {(tab === 'chats' || tab === 'channels') && (
-        <View style={s.searchWrap}>
-          <Ionicons name="search" size={18} color={C.muted} />
-          <TextInput style={s.searchInput} placeholder="Search chats" placeholderTextColor={C.muted} value={query} onChangeText={setQuery} />
-        </View>
-      )}
-      {tab === 'status' || tab === 'calls' ? (
-        <View style={s.empty}>
-          <MaterialCommunityIcons name={tab === 'status' ? 'circle-slice-8' : 'phone-outline'} size={56} color={C.muted} />
-          <Text style={s.emptyTitle}>{tab === 'status' ? 'Status' : 'Calls'} — coming soon</Text>
-          <Text style={s.hint}>Not built yet in this version. Chats, groups and channels work now.</Text>
-        </View>
-      ) : (
-        <FlatList
-          data={list}
-          keyExtractor={(c) => String(c.id)}
-          refreshing={refreshing}
-          onRefresh={onRefresh}
-          renderItem={({ item }) => (
-            <ChatRow chat={item} me={me} typing={!!typingChats[item.id]} onPress={() => onOpenChat(item)} />
-          )}
-          ListEmptyComponent={(
-            <View style={s.empty}>
-              <Text style={s.emptyTitle}>{tab === 'channels' ? 'No channels yet' : 'No chats yet'}</Text>
-              <Text style={s.hint}>Tap the green button to start.</Text>
+      </ScrollView>
+      <FlatList
+        data={list}
+        keyExtractor={(c) => String(c.id)}
+        refreshing={refreshing}
+        onRefresh={refreshChats}
+        renderItem={({ item }) => (
+          <ChatRow chat={item} ctx={ctx} onPress={() => openChat(item)} onLongPress={() => setRowMenu(item)} />
+        )}
+        ListFooterComponent={q && msgResults.length ? (
+          <View>
+            <SectionLabel>Messages</SectionLabel>
+            {msgResults.map((m) => {
+              const chat = chats.find((c) => String(c.id) === String(m.chatId));
+              return (
+                <Pressable key={String(m.id)} style={s.row} onPress={() => chat && openChat(chat)}>
+                  <Avatar name={chat ? chatTitle(chat, me) : '?'} size={49} uri={chat ? api.abs(chatAvatar(chat, me)) : null} />
+                  <View style={[s.rowBody, s.rowDivider]}>
+                    <View style={s.rowTop}>
+                      <Text style={s.rowTitle} numberOfLines={1}>{chat ? chatTitle(chat, me) : 'Message'}</Text>
+                      <Text style={s.rowTime}>{fmtTime(m.createdAt)}</Text>
+                    </View>
+                    <Text style={s.rowPreview} numberOfLines={1}>{msgPreview(m, me)}</Text>
+                  </View>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
+        ListEmptyComponent={(
+          <EmptyState icon="chatbubbles-outline" title={q ? 'No results found' : 'No chats yet'}
+            hint={q ? `Nothing matches “${query.trim()}”.` : 'Tap the green button to start chatting.'} />
+        )}
+        contentContainerStyle={{ paddingBottom: 96 }}
+      />
+      <Fab icon="chatbubble" onPress={() => push({ name: 'newChat' })} />
+      <MenuModal visible={menu} onClose={() => setMenu(false)} items={[
+        { label: 'New group', onPress: () => push({ name: 'newGroup' }) },
+        { label: 'New broadcast', onPress: () => push({ name: 'newBroadcast' }) },
+        { label: 'New channel', onPress: () => push({ name: 'newChannel' }) },
+        { label: 'Starred messages', onPress: () => push({ name: 'starred' }) },
+        { label: 'Settings', onPress: () => setTab('you') },
+      ]} />
+      <Modal visible={!!rowMenu} transparent animationType="fade" onRequestClose={() => setRowMenu(null)}>
+        <Pressable style={s.modalBg} onPress={() => setRowMenu(null)}>
+          <View style={s.actionSheet}>
+            <Text style={[s.rowTitle, { paddingHorizontal: 8, paddingBottom: 8 }]} numberOfLines={1}>
+              {rowMenu ? chatTitle(rowMenu, me) : ''}
+            </Text>
+            {rowMenu && [
+              {
+                icon: 'pin-outline', label: (rowMenu.pinned || ctx.pinnedIds.includes(String(rowMenu.id))) ? 'Unpin chat' : 'Pin chat',
+                onPress: () => ctx.togglePinChat(rowMenu),
+              },
+              {
+                icon: rowMenu.muted ? 'volume-high-outline' : 'volume-mute-outline',
+                label: rowMenu.muted ? 'Unmute notifications' : 'Mute notifications',
+                onPress: () => ctx.toggleMuteChat(rowMenu),
+              },
+              {
+                icon: 'archive-outline', label: 'Archive chat',
+                onPress: () => ctx.archiveChat(rowMenu),
+              },
+              {
+                icon: 'information-circle-outline', label: rowMenu.type === 'dm' ? 'View contact' : 'Chat info',
+                onPress: () => push({ name: 'info', chat: rowMenu }),
+              },
+            ].map((it) => (
+              <Pressable key={it.label} style={s.actionRow} onPress={() => { setRowMenu(null); it.onPress(); }}>
+                <Ionicons name={it.icon} size={22} color={C.muted} />
+                <Text style={s.actionText}>{it.label}</Text>
+              </Pressable>
+            ))}
+          </View>
+        </Pressable>
+      </Modal>
+    </View>
+  );
+}
+
+/* ---------------- Bottom navigation ---------------- */
+function BottomNav({ ctx }) {
+  const { tab, setTab, chats, me, api, statusUnread } = ctx;
+  const unreadChats = chats.filter((c) => (c.unreadCount || 0) > 0).length;
+  const tabs = [
+    { key: 'chats', label: 'Chats', icon: 'chatbubble', outline: 'chatbubble-outline', badge: unreadChats },
+    { key: 'updates', label: 'Updates', icon: 'disc', outline: 'disc-outline', badge: statusUnread, dot: statusUnread > 0 },
+    { key: 'communities', label: 'Communities', icon: 'people', outline: 'people-outline' },
+    { key: 'calls', label: 'Calls', icon: 'call', outline: 'call-outline' },
+    { key: 'you', label: 'You', avatar: true },
+  ];
+  return (
+    <View style={s.bottomNav}>
+      {tabs.map((t) => {
+        const active = tab === t.key;
+        return (
+          <Pressable key={t.key} style={s.navItem} onPress={() => setTab(t.key)}
+            android_ripple={{ color: 'rgba(233,237,239,0.08)', borderless: true }}>
+            <View style={[s.navPill, active && { backgroundColor: C.pillNav }]}>
+              {t.avatar ? (
+                <Avatar name={me?.name || me?.username} size={24} uri={api.abs(userAvatar(me))} />
+              ) : (
+                <Ionicons name={active ? t.icon : t.outline} size={24} color={C.text} />
+              )}
+              {!!t.badge && (
+                <View style={s.navBadge}>
+                  <Text style={s.navBadgeText}>{t.badge > 99 ? '99+' : t.badge}</Text>
+                </View>
+              )}
+            </View>
+            <Text style={[s.navLabel, active && { fontWeight: '600' }]}>{t.label}</Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+/* ---------------- Status / Updates ---------------- */
+/* Normalise whatever shape /api/status returns into grouped updates. */
+function normalizeStatus(data, me, viewedIds) {
+  let mine = [];
+  let groups = [];
+  const isGroup = (x) => x && (Array.isArray(x.statuses) || Array.isArray(x.items));
+  const toGroup = (user, items) => ({
+    user,
+    items: items.slice().sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)),
+    latest: items.reduce((mx, i) => (new Date(i.createdAt) > new Date(mx?.createdAt || 0) ? i : mx), null),
+    viewed: items.every((i) => i.viewed || i.seen || viewedIds.includes(String(i.id))),
+  });
+  const flat = (arr) => {
+    const byUser = {};
+    arr.forEach((st) => {
+      const u = st.user || st.author || { id: st.userId, name: st.userName || st.name, username: st.username, photoUrl: st.photoUrl || st.avatarUrl };
+      const key = String(uid(u) ?? st.userId);
+      if (key === String(me?.id)) { mine.push(st); return; }
+      byUser[key] = byUser[key] || { user: u, items: [] };
+      byUser[key].items.push(st);
+    });
+    return Object.values(byUser).map((g) => toGroup(g.user, g.items));
+  };
+  if (Array.isArray(data)) groups = flat(data);
+  else if (data && typeof data === 'object') {
+    if (Array.isArray(data.mine)) mine = data.mine;
+    if (Array.isArray(data.myStatus)) mine = data.myStatus;
+    const recent = data.recent || data.updates || data.statuses || data.groups || [];
+    if (recent.length && isGroup(recent[0])) {
+      groups = recent.map((g) => toGroup(g.user || g.author || g, g.statuses || g.items || []));
+    } else if (recent.length) groups = flat(recent);
+    if (Array.isArray(data.viewed)) {
+      groups = groups.concat(data.viewed.map((g) => isGroup(g)
+        ? { ...toGroup(g.user || g, g.statuses || g.items || []), viewed: true }
+        : toGroup(g.user || { id: g.userId, name: g.name }, [g])));
+    }
+  }
+  mine = mine.slice().sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+  groups.sort((a, b) => new Date(b.latest?.createdAt || 0) - new Date(a.latest?.createdAt || 0));
+  return { mine, groups };
+}
+
+function StatusVideo({ uri, paused }) {
+  const player = useVideoPlayer(uri ? { uri } : null, (p) => { p.loop = false; if (!paused) p.play(); });
+  useEffect(() => {
+    try { if (paused) player.pause(); else player.play(); } catch { /* player may be released */ }
+  }, [paused, player]);
+  return <VideoView player={player} style={{ flex: 1, width: '100%' }} contentFit="contain" nativeControls={false} />;
+}
+
+function StatusViewer({ ctx, group, isMine, onClose }) {
+  const { api, me } = ctx;
+  const items = group.items;
+  const [idx, setIdx] = useState(() => {
+    const firstUnviewed = items.findIndex((i) => !i.viewed && !ctx.viewedStatusIds.includes(String(i.id)));
+    return isMine || firstUnviewed < 0 ? 0 : firstUnviewed;
+  });
+  const [paused, setPaused] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [reply, setReply] = useState('');
+  const [viewers, setViewers] = useState(null);
+  const item = items[idx];
+  const DURATION = item?.type === 'video' ? 15000 : 5000;
+
+  useEffect(() => { setProgress(0); }, [idx]);
+  useEffect(() => {
+    if (!item || paused || viewers) return undefined;
+    const started = Date.now() - progress * DURATION;
+    const t = setInterval(() => {
+      const p = (Date.now() - started) / DURATION;
+      if (p >= 1) {
+        clearInterval(t);
+        if (idx < items.length - 1) setIdx(idx + 1); else onClose();
+      } else setProgress(p);
+    }, 50);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [idx, paused, viewers, item?.id]);
+
+  useEffect(() => {
+    if (item && !isMine) ctx.markStatusViewed(item);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item?.id]);
+
+  if (!item) return null;
+  const user = isMine ? me : group.user;
+  const bg = item.bgColor || item.backgroundColor || item.color || '#1F2C34';
+
+  async function sendReply(text) {
+    const body = (text ?? reply).trim();
+    if (!body) return;
+    try {
+      await api.post(`/api/status/${item.id}/reply`, { text: body });
+      setReply('');
+      Alert.alert('BeraChat', 'Reply sent.');
+    } catch (e) { Alert.alert('BeraChat', e.message); }
+  }
+  async function showViewers() {
+    setPaused(true);
+    try {
+      const data = await api.get(`/api/status/${item.id}/viewers`);
+      setViewers(asArray(data, ['viewers', 'users']));
+    } catch {
+      setViewers([]);
+    }
+  }
+
+  return (
+    <Modal visible transparent={false} animationType="fade" onRequestClose={onClose}>
+      <View style={{ flex: 1, backgroundColor: '#000' }}>
+        <View style={{ flex: 1, backgroundColor: item.type === 'text' ? bg : '#000' }}>
+          {item.type === 'image' && item.mediaUrl ? (
+            <Image source={{ uri: api.abs(item.mediaUrl) }} style={{ flex: 1, width: '100%' }} resizeMode="contain" />
+          ) : item.type === 'video' && item.mediaUrl ? (
+            <StatusVideo key={item.id} uri={api.abs(item.mediaUrl)} paused={paused} />
+          ) : (
+            <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 32 }}>
+              <Text style={{ color: '#fff', fontSize: 28, lineHeight: 36, textAlign: 'center', fontWeight: '500' }}>
+                {item.body || item.text || item.caption || ''}
+              </Text>
             </View>
           )}
-        />
+          {!!(item.caption && item.type !== 'text') && (
+            <Text style={{ color: '#fff', fontSize: 16, textAlign: 'center', padding: 12 }}>{item.caption}</Text>
+          )}
+          {/* tap zones: left = previous, right = next, hold = pause */}
+          <Pressable style={{ position: 'absolute', left: 0, top: 90, bottom: 90, width: '32%' }}
+            onPress={() => (idx > 0 ? setIdx(idx - 1) : onClose())}
+            onPressIn={() => setPaused(true)} onPressOut={() => setPaused(false)} />
+          <Pressable style={{ position: 'absolute', right: 0, top: 90, bottom: 90, width: '68%' }}
+            onPress={() => (idx < items.length - 1 ? setIdx(idx + 1) : onClose())}
+            onPressIn={() => setPaused(true)} onPressOut={() => setPaused(false)} />
+        </View>
+
+        {/* progress segments + header */}
+        <View style={{ position: 'absolute', top: TOP_INSET, left: 0, right: 0, paddingHorizontal: 10 }}>
+          <View style={{ flexDirection: 'row', gap: 4 }}>
+            {items.map((it, i) => (
+              <View key={String(it.id ?? i)} style={{ flex: 1, height: 2.5, borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.35)', overflow: 'hidden' }}>
+                <View style={{
+                  height: '100%', backgroundColor: '#fff',
+                  width: i < idx ? '100%' : i === idx ? `${Math.round(progress * 100)}%` : '0%',
+                }} />
+              </View>
+            ))}
+          </View>
+          <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 10 }}>
+            <IconBtn name="arrow-back" color="#fff" onPress={onClose} />
+            <Avatar name={user?.name || user?.username} size={40} uri={api.abs(userAvatar(user))} />
+            <View style={{ flex: 1, marginLeft: 10 }}>
+              <Text style={{ color: '#fff', fontSize: 17, fontWeight: '600' }} numberOfLines={1}>
+                {isMine ? 'My status' : user?.name || user?.username}
+              </Text>
+              <Text style={{ color: 'rgba(255,255,255,0.75)', fontSize: 13 }}>
+                {fmtTime(item.createdAt)}{fmtTime(item.createdAt) !== fmtClock(item.createdAt) ? `, ${fmtClock(item.createdAt)}` : ''}
+              </Text>
+            </View>
+            <IconBtn name="ellipsis-vertical" color="#fff" onPress={() => {
+              if (isMine) {
+                Alert.alert('My status', 'Delete this status update?', [
+                  { text: 'Cancel', style: 'cancel' },
+                  {
+                    text: 'Delete', style: 'destructive',
+                    onPress: async () => {
+                      try { await api.del(`/api/status/${item.id}`); ctx.refreshStatus(); onClose(); }
+                      catch (e) { Alert.alert('BeraChat', e.message); }
+                    },
+                  },
+                ]);
+              } else {
+                Alert.alert(user?.name || 'Status', `Posted ${fmtTime(item.createdAt)} at ${fmtClock(item.createdAt)}.`);
+              }
+            }} />
+          </View>
+        </View>
+
+        {/* bottom: viewers (own) or reply bar */}
+        <View style={{ paddingHorizontal: 12, paddingBottom: 18, paddingTop: 8, backgroundColor: '#000' }}>
+          {isMine ? (
+            <Pressable onPress={showViewers} style={{ alignItems: 'center', gap: 2 }}>
+              <Ionicons name="eye-outline" size={24} color="#fff" />
+              <Text style={{ color: '#fff', fontSize: 13 }}>
+                {item.viewCount ?? item.views ?? item.viewersCount ?? 0}
+              </Text>
+            </Pressable>
+          ) : (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <View style={[s.composerBox, { backgroundColor: 'transparent', borderWidth: 1, borderColor: 'rgba(255,255,255,0.5)' }]}>
+                <TextInput style={[s.composerInput, { color: '#fff' }]} placeholder="Reply"
+                  placeholderTextColor="rgba(255,255,255,0.7)" value={reply} onChangeText={setReply}
+                  onFocus={() => setPaused(true)} onBlur={() => setPaused(false)} />
+              </View>
+              {reply.trim() ? (
+                <Pressable style={s.sendBtn} onPress={() => sendReply()}>
+                  <Ionicons name="send" size={20} color="#0B141A" />
+                </Pressable>
+              ) : (
+                <Pressable onPress={() => sendReply('❤️')} hitSlop={8}>
+                  <Ionicons name="heart-outline" size={30} color="#fff" />
+                </Pressable>
+              )}
+            </View>
+          )}
+        </View>
+
+        <Modal visible={viewers !== null} transparent animationType="slide"
+          onRequestClose={() => { setViewers(null); setPaused(false); }}>
+          <Pressable style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' }}
+            onPress={() => { setViewers(null); setPaused(false); }}>
+            <Pressable style={{ backgroundColor: C.surface, borderTopLeftRadius: 18, borderTopRightRadius: 18, maxHeight: '65%', paddingBottom: 20 }}>
+              <Text style={[s.rowTitle, { padding: 16 }]}>
+                Viewed by {viewers?.length ?? item.viewCount ?? 0}
+              </Text>
+              <FlatList
+                data={viewers || []}
+                keyExtractor={(v, i) => String(uid(v.user || v) ?? i)}
+                renderItem={({ item: v }) => {
+                  const u = v.user || v;
+                  return (
+                    <View style={s.row}>
+                      <Avatar name={u.name || u.username} size={49} uri={api.abs(userAvatar(u))} />
+                      <View style={[s.rowBody, s.rowDivider]}>
+                        <Text style={s.rowTitle} numberOfLines={1}>{u.name || u.username}</Text>
+                        <Text style={s.rowPreview}>{v.viewedAt || v.createdAt ? fmtTime(v.viewedAt || v.createdAt) : `@${u.username || ''}`}</Text>
+                      </View>
+                    </View>
+                  );
+                }}
+                ListEmptyComponent={<Text style={[s.hint, { paddingHorizontal: 16 }]}>No views yet.</Text>}
+              />
+            </Pressable>
+          </Pressable>
+        </Modal>
+      </View>
+    </Modal>
+  );
+}
+
+/* Post a status: text on a colour, or photo/video from gallery/camera. */
+function PostStatusScreen({ ctx, pop, initial }) {
+  const { api } = ctx;
+  const [text, setText] = useState('');
+  const [color, setColor] = useState(STATUS_COLORS[0]);
+  const [media, setMedia] = useState(initial || null); // {uri, mime, type}
+  const [caption, setCaption] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function pick(fromCamera) {
+    try {
+      const perm = fromCamera
+        ? await ImagePicker.requestCameraPermissionsAsync()
+        : await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) return Alert.alert('BeraChat', 'Permission is needed to add a photo or video.');
+      const res = fromCamera
+        ? await ImagePicker.launchCameraAsync({ mediaTypes: ['images', 'videos'], quality: 0.8 })
+        : await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images', 'videos'], quality: 0.8 });
+      if (res.canceled || !res.assets?.length) return;
+      const a = res.assets[0];
+      setMedia({ uri: a.uri, mime: a.mimeType || (a.type === 'video' ? 'video/mp4' : 'image/jpeg'), type: a.type === 'video' ? 'video' : 'image' });
+    } catch (e) { Alert.alert('BeraChat', e.message); }
+  }
+
+  async function post() {
+    if (!media && !text.trim()) return Alert.alert('BeraChat', 'Write something or add a photo/video.');
+    setBusy(true);
+    try {
+      let payload;
+      if (media) {
+        const url = await api.upload(media.uri, media.mime);
+        payload = { type: media.type, mediaUrl: url, caption: caption.trim() || undefined, body: caption.trim() || undefined };
+      } else {
+        payload = { type: 'text', body: text.trim(), text: text.trim(), bgColor: color, backgroundColor: color };
+      }
+      await api.post('/api/status', payload);
+      await ctx.refreshStatus();
+      pop();
+    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+  }
+
+  return (
+    <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <ScreenHeader title="Status" onBack={pop}
+        right={(
+          <View style={{ flexDirection: 'row' }}>
+            <IconBtn name="images-outline" onPress={() => pick(false)} />
+            <IconBtn name="camera-outline" onPress={() => pick(true)} />
+          </View>
+        )} />
+      {media ? (
+        <View style={{ flex: 1, backgroundColor: '#000' }}>
+          {media.type === 'video'
+            ? <StatusVideo uri={media.uri} paused={false} />
+            : <Image source={{ uri: media.uri }} style={{ flex: 1, width: '100%' }} resizeMode="contain" />}
+          <IconBtn name="close" color="#fff" onPress={() => setMedia(null)}
+            style={{ position: 'absolute', top: 10, right: 10, backgroundColor: 'rgba(0,0,0,0.45)', borderRadius: 20 }} />
+        </View>
+      ) : (
+        <View style={{ flex: 1, backgroundColor: color, alignItems: 'center', justifyContent: 'center', padding: 28 }}>
+          <TextInput
+            style={{ color: '#fff', fontSize: 28, lineHeight: 36, textAlign: 'center', width: '100%', fontWeight: '500' }}
+            placeholder="Type a status" placeholderTextColor="rgba(255,255,255,0.65)"
+            value={text} onChangeText={setText} multiline autoFocus maxLength={700}
+          />
+        </View>
       )}
-      {(tab === 'chats' || tab === 'channels') && (
-        <Pressable style={s.fab} onPress={() => onNavigate(tab === 'channels' ? 'newChannel' : 'newChat')}>
-          <MaterialCommunityIcons name={tab === 'channels' ? 'bullhorn' : 'message-text'} size={26} color="#0B141A" />
+      {!media && (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}
+          contentContainerStyle={{ padding: 12, gap: 10 }}>
+          {STATUS_COLORS.map((c) => (
+            <Pressable key={c} onPress={() => setColor(c)}
+              style={{
+                width: 40, height: 40, borderRadius: 20, backgroundColor: c,
+                borderWidth: color === c ? 3 : 1, borderColor: color === c ? C.accent : C.divider,
+              }} />
+          ))}
+        </ScrollView>
+      )}
+      <View style={s.composer}>
+        {media && (
+          <View style={s.composerBox}>
+            <TextInput style={s.composerInput} placeholder="Add a caption…" placeholderTextColor={C.muted}
+              value={caption} onChangeText={setCaption} />
+          </View>
+        )}
+        <View style={{ flex: media ? 0 : 1 }} />
+        <Pressable style={s.sendBtn} onPress={post} disabled={busy}>
+          {busy ? <ActivityIndicator color="#0B141A" size="small" /> : <Ionicons name="send" size={20} color="#0B141A" />}
         </Pressable>
+      </View>
+    </KeyboardAvoidingView>
+  );
+}
+
+function UpdatesTab({ ctx }) {
+  const { me, api, chats, push, openChat, statusData, refreshStatus } = ctx;
+  const [viewer, setViewer] = useState(null); // {group, isMine}
+  const [menu, setMenu] = useState(false);
+  const { mine, groups } = statusData;
+  const recent = groups.filter((g) => !g.viewed);
+  const viewed = groups.filter((g) => g.viewed);
+  const channels = chats.filter((c) => c.type === 'channel');
+
+  useEffect(() => { refreshStatus(); }, [refreshStatus]);
+
+  const statusRow = (g) => (
+    <Pressable key={String(uid(g.user))} style={s.row}
+      onPress={() => setViewer({ group: g, isMine: false })}
+      android_ripple={{ color: 'rgba(233,237,239,0.06)' }}>
+      <RingAvatar name={g.user?.name || g.user?.username} uri={api.abs(userAvatar(g.user))}
+        size={49} segments={g.items.length} viewed={g.viewed} />
+      <View style={[s.rowBody, s.rowDivider, { marginLeft: 11 }]}>
+        <Text style={s.rowTitle} numberOfLines={1}>{g.user?.name || g.user?.username}</Text>
+        <Text style={s.rowPreview}>{fmtTime(g.latest?.createdAt)}, {fmtClock(g.latest?.createdAt)}</Text>
+      </View>
+    </Pressable>
+  );
+
+  return (
+    <View style={{ flex: 1 }}>
+      <MainHeader title="Updates" onCamera={() => ctx.postStatusFromCamera()}
+        onSearch={() => ctx.setTab('chats')} onMenu={() => setMenu(true)} />
+      <ScrollView contentContainerStyle={{ paddingBottom: 110 }}>
+        <SectionLabel>Status</SectionLabel>
+        <Pressable style={s.row} android_ripple={{ color: 'rgba(233,237,239,0.06)' }}
+          onPress={() => (mine.length ? setViewer({ group: { user: me, items: mine }, isMine: true }) : push({ name: 'postStatus' }))}>
+          <View>
+            {mine.length
+              ? <RingAvatar name={me?.name || me?.username} uri={api.abs(userAvatar(me))} size={49} segments={mine.length} />
+              : <Avatar name={me?.name || me?.username} size={49} uri={api.abs(userAvatar(me))} />}
+            <View style={s.plusBadge}><Ionicons name="add" size={16} color="#fff" /></View>
+          </View>
+          <View style={[s.rowBody, { marginLeft: mine.length ? 11 : 15 }]}>
+            <Text style={s.rowTitle}>My status</Text>
+            <Text style={s.rowPreview} numberOfLines={1}>
+              {mine.length ? `${fmtTime(mine[mine.length - 1].createdAt)}, ${fmtClock(mine[mine.length - 1].createdAt)} · Tap to view` : 'Tap to add status update'}
+            </Text>
+          </View>
+          <IconBtn name="pencil" color={C.muted} onPress={() => push({ name: 'postStatus' })} />
+        </Pressable>
+
+        {recent.length > 0 && <SectionLabel>Recent updates</SectionLabel>}
+        {recent.map(statusRow)}
+        {viewed.length > 0 && <SectionLabel>Viewed updates</SectionLabel>}
+        {viewed.map(statusRow)}
+        {!groups.length && (
+          <Text style={[s.hint, { paddingHorizontal: 16, marginTop: 6 }]}>
+            No status updates yet. When your contacts post, they'll appear here for 24 hours.
+          </Text>
+        )}
+
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingRight: 12, marginTop: 14 }}>
+          <SectionLabel style={{ marginTop: 0 }}>Channels</SectionLabel>
+          <Pressable onPress={() => push({ name: 'exploreChannels' })} hitSlop={8}
+            style={{ backgroundColor: C.chip, borderRadius: 16, paddingHorizontal: 14, height: 32, justifyContent: 'center' }}>
+            <Text style={{ color: C.text, fontSize: 14, fontWeight: '500' }}>Explore</Text>
+          </Pressable>
+        </View>
+        <Text style={[s.hint, { paddingHorizontal: 16 }]}>Stay updated on topics that matter to you. Find channels to follow below.</Text>
+        {channels.map((c) => (
+          <ChatRow key={String(c.id)} chat={c} ctx={ctx} onPress={() => openChat(c)} />
+        ))}
+        <Pressable style={s.row} onPress={() => push({ name: 'exploreChannels' })}>
+          <View style={[s.roundBtn, { backgroundColor: C.accent }]}>
+            <Ionicons name="compass-outline" size={24} color="#0B141A" />
+          </View>
+          <View style={[s.rowBody, s.rowDivider]}>
+            <Text style={s.rowTitle}>Find channels</Text>
+            <Text style={s.rowPreview}>Explore and join channels</Text>
+          </View>
+        </Pressable>
+        <Pressable style={s.row} onPress={() => push({ name: 'newChannel' })}>
+          <View style={[s.roundBtn, { backgroundColor: C.accent }]}>
+            <Ionicons name="add" size={24} color="#0B141A" />
+          </View>
+          <View style={[s.rowBody, s.rowDivider]}>
+            <Text style={s.rowTitle}>Create channel</Text>
+            <Text style={s.rowPreview}>Share updates with followers</Text>
+          </View>
+        </Pressable>
+      </ScrollView>
+      <Fab icon="camera" onPress={() => ctx.postStatusFromCamera()} />
+      <Pressable style={s.fabSecondaryWrap} onPress={() => push({ name: 'postStatus' })}>
+        <MaterialCommunityIcons name="pencil" size={20} color={C.accent} />
+      </Pressable>
+      <MenuModal visible={menu} onClose={() => setMenu(false)} items={[
+        { label: 'Status privacy', onPress: () => push({ name: 'privacy' }) },
+        { label: 'Create channel', onPress: () => push({ name: 'newChannel' }) },
+        { label: 'Settings', onPress: () => ctx.setTab('you') },
+      ]} />
+      {viewer && (
+        <StatusViewer ctx={ctx} group={viewer.group} isMine={viewer.isMine}
+          onClose={() => { setViewer(null); refreshStatus(); }} />
       )}
     </View>
   );
 }
 
-// ---------- New chat / group / channel / contacts ----------
-function UserRow({ user, selected, onPress, subtitle }) {
+function ExploreChannelsScreen({ ctx, pop }) {
+  const { api, chats, openChat, push } = ctx;
+  const [found, setFound] = useState(null);
+  const [busy, setBusy] = useState(true);
+  const mine = chats.filter((c) => c.type === 'channel');
+  const mineIds = new Set(mine.map((c) => String(c.id)));
+
+  useEffect(() => {
+    (async () => {
+      for (const path of ['/api/channels', '/api/channels/explore']) {
+        try {
+          const data = await api.get(path);
+          const list = asArray(data, ['channels', 'results']);
+          if (list.length) { setFound(list); setBusy(false); return; }
+        } catch { /* try next */ }
+      }
+      setFound([]);
+      setBusy(false);
+    })();
+  }, [api]);
+
+  async function join(channel) {
+    try {
+      const data = await api.post(`/api/chats/${channel.id}/join`);
+      await ctx.refreshChats();
+      openChat(data.chat || channel);
+    } catch (e) { Alert.alert('BeraChat', e.message); }
+  }
+
+  const others = (found || []).filter((c) => !mineIds.has(String(c.id)));
   return (
-    <Pressable style={s.row} onPress={onPress}>
-      <Avatar name={user.name || user.username} uri={user.avatarUrl} />
-      <View style={{ flex: 1, marginLeft: 12 }}>
-        <Text style={s.rowTitle}>{user.name || user.username}</Text>
-        <Text style={s.rowPreview} numberOfLines={1}>{subtitle || `@${user.username}${user.about ? ' · ' + user.about : ''}`}</Text>
+    <View style={{ flex: 1 }}>
+      <ScreenHeader title="Explore channels" onBack={pop} />
+      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
+        {mine.length > 0 && <SectionLabel>Channels you follow</SectionLabel>}
+        {mine.map((c) => <ChatRow key={String(c.id)} chat={c} ctx={ctx} onPress={() => openChat(c)} />)}
+        <SectionLabel>Find channels to follow</SectionLabel>
+        {busy ? <ActivityIndicator color={C.accent} style={{ marginTop: 24 }} />
+          : others.length ? others.map((c) => (
+            <View key={String(c.id)} style={s.row}>
+              <Avatar name={c.name} size={49} uri={api.abs(chatAvatar(c, ctx.me))} icon="megaphone" />
+              <View style={[s.rowBody, s.rowDivider]}>
+                <Text style={s.rowTitle} numberOfLines={1}>{c.name}</Text>
+                <Text style={s.rowPreview} numberOfLines={1}>
+                  {c.description || `${c.memberCount ?? c.followers ?? ''} followers`.trim()}
+                </Text>
+              </View>
+              <Pressable onPress={() => join(c)}
+                style={{ backgroundColor: C.chipActive, borderRadius: 16, paddingHorizontal: 16, height: 32, justifyContent: 'center' }}>
+                <Text style={{ color: '#D9FDD3', fontSize: 14, fontWeight: '600' }}>Follow</Text>
+              </Pressable>
+            </View>
+          )) : (
+            <Text style={[s.hint, { paddingHorizontal: 16 }]}>
+              No other channels to explore yet. Create one and invite people to follow it.
+            </Text>
+          )}
+        <Pressable style={[s.primaryBtn, { marginHorizontal: 16, marginTop: 20 }]} onPress={() => push({ name: 'newChannel' })}>
+          <Text style={s.primaryBtnText}>Create channel</Text>
+        </Pressable>
+      </ScrollView>
+    </View>
+  );
+}
+
+/* ---------------- Communities + Broadcasts ---------------- */
+function normalizeBroadcasts(data) {
+  return asArray(data, ['broadcasts', 'lists', 'results']).map((b) => ({
+    ...b,
+    members: b.members || b.recipients || b.memberIds?.map((id) => ({ id })) || [],
+  }));
+}
+
+function CommunitiesTab({ ctx }) {
+  const { chats, push, openChat, api } = ctx;
+  const [broadcasts, setBroadcasts] = useState([]);
+  const [menu, setMenu] = useState(false);
+  const groups = chats.filter((c) => c.type === 'group');
+  const channels = chats.filter((c) => c.type === 'channel');
+
+  const load = useCallback(async () => {
+    try { setBroadcasts(normalizeBroadcasts(await api.get('/api/broadcasts'))); }
+    catch { setBroadcasts([]); }
+  }, [api]);
+  useEffect(() => { load(); }, [load]);
+
+  return (
+    <View style={{ flex: 1 }}>
+      <MainHeader title="Communities" onMenu={() => setMenu(true)} />
+      <ScrollView contentContainerStyle={{ paddingBottom: 110 }}>
+        <Pressable style={s.row} onPress={() => push({ name: 'newGroup' })}
+          android_ripple={{ color: 'rgba(233,237,239,0.06)' }}>
+          <View style={[s.roundBtn, { backgroundColor: C.accent }]}>
+            <Ionicons name="people" size={24} color="#0B141A" />
+          </View>
+          <View style={[s.rowBody, s.rowDivider]}>
+            <Text style={s.rowTitle}>New community</Text>
+            <Text style={s.rowPreview}>Start a group for your people</Text>
+          </View>
+        </Pressable>
+
+        <SectionLabel>Your groups</SectionLabel>
+        {groups.length ? groups.map((g) => (
+          <ChatRow key={String(g.id)} chat={g} ctx={ctx} onPress={() => openChat(g)} />
+        )) : <Text style={[s.hint, { paddingHorizontal: 16 }]}>No groups yet. Create one to chat with many people at once.</Text>}
+
+        {channels.length > 0 && <SectionLabel>Your channels</SectionLabel>}
+        {channels.map((c) => <ChatRow key={String(c.id)} chat={c} ctx={ctx} onPress={() => openChat(c)} />)}
+
+        <SectionLabel>Broadcast lists</SectionLabel>
+        <Pressable style={s.row} onPress={() => push({ name: 'newBroadcast' })}>
+          <View style={[s.roundBtn, { backgroundColor: C.accent }]}>
+            <MaterialCommunityIcons name="broadcast" size={24} color="#0B141A" />
+          </View>
+          <View style={[s.rowBody, s.rowDivider]}>
+            <Text style={s.rowTitle}>New broadcast</Text>
+            <Text style={s.rowPreview}>Message many people at once</Text>
+          </View>
+        </Pressable>
+        {broadcasts.map((b) => (
+          <Pressable key={String(b.id)} style={s.row}
+            onPress={() => push({ name: 'broadcast', broadcast: b })}
+            onLongPress={() => Alert.alert('BeraChat', `Delete broadcast list “${b.name || 'Broadcast'}”?`, [
+              { text: 'Cancel', style: 'cancel' },
+              {
+                text: 'Delete', style: 'destructive',
+                onPress: async () => {
+                  try { await api.del(`/api/broadcasts/${b.id}`); load(); }
+                  catch (e) { Alert.alert('BeraChat', e.message); }
+                },
+              },
+            ])}>
+            <Avatar name={b.name || 'Broadcast'} size={49} icon="megaphone" />
+            <View style={[s.rowBody, s.rowDivider]}>
+              <View style={s.rowTop}>
+                <Text style={s.rowTitle} numberOfLines={1}>{b.name || 'Broadcast list'}</Text>
+                <Text style={s.rowTime}>{fmtTime(b.lastMessage?.createdAt || b.updatedAt)}</Text>
+              </View>
+              <Text style={s.rowPreview} numberOfLines={1}>
+                {b.lastMessage ? msgPreview(b.lastMessage, ctx.me) : `${b.members.length} recipients`}
+              </Text>
+            </View>
+          </Pressable>
+        ))}
+      </ScrollView>
+      <Fab icon="people" onPress={() => push({ name: 'newGroup' })} />
+      <MenuModal visible={menu} onClose={() => setMenu(false)} items={[
+        { label: 'New group', onPress: () => push({ name: 'newGroup' }) },
+        { label: 'New broadcast', onPress: () => push({ name: 'newBroadcast' }) },
+        { label: 'Settings', onPress: () => ctx.setTab('you') },
+      ]} />
+    </View>
+  );
+}
+
+function BroadcastScreen({ ctx, pop, broadcast }) {
+  const { api } = ctx;
+  const [text, setText] = useState('');
+  const [sent, setSent] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const members = broadcast.members || [];
+
+  async function send() {
+    const body = text.trim();
+    if (!body || busy) return;
+    setBusy(true);
+    try {
+      await api.post(`/api/broadcasts/${broadcast.id}/send`, { text: body });
+      setSent((prev) => [...prev, { id: Date.now(), body, createdAt: new Date().toISOString() }]);
+      setText('');
+      ctx.refreshChats();
+    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+  }
+
+  return (
+    <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <ScreenHeader title={broadcast.name || 'Broadcast list'}
+        subtitle={`${members.length} recipients`} onBack={pop}
+        avatar={<Avatar name={broadcast.name || 'Broadcast'} size={40} icon="megaphone" />} />
+      <View style={{ backgroundColor: C.surface, paddingHorizontal: 16, paddingVertical: 10 }}>
+        <Text style={s.hint}>
+          Recipients get this as a normal message in your chat with them. Only people who have
+          saved your number will receive broadcast messages.
+        </Text>
+        {!!members.length && (
+          <Text style={[s.rowPreview, { marginTop: 2 }]} numberOfLines={2}>
+            {members.map((m) => (m.user || m).name || (m.user || m).username).filter(Boolean).join(', ')}
+          </Text>
+        )}
       </View>
-      {selected !== undefined && (
-        <Ionicons name={selected ? 'checkmark-circle' : 'ellipse-outline'} size={26} color={selected ? C.accent : C.muted} />
-      )}
+      <Wallpaper>
+        <ScrollView contentContainerStyle={{ padding: 12, paddingBottom: 20 }}>
+          {sent.map((m) => (
+            <View key={m.id} style={[s.bubbleWrap, { alignItems: 'flex-end' }]}>
+              <View style={[s.bubble, { backgroundColor: C.out, borderTopRightRadius: 0 }]}>
+                <Text style={s.msgText}>{m.body}</Text>
+                <View style={s.metaRow}><Text style={s.meta}>{fmtClock(m.createdAt)}</Text><Ticks status="delivered" /></View>
+              </View>
+            </View>
+          ))}
+          {!sent.length && (
+            <View style={s.dateChipWrap}><Text style={s.dateChip}>Send a message to {members.length} people</Text></View>
+          )}
+        </ScrollView>
+      </Wallpaper>
+      <View style={s.composer}>
+        <View style={s.composerBox}>
+          <TextInput style={s.composerInput} placeholder="Message" placeholderTextColor={C.muted}
+            value={text} onChangeText={setText} multiline />
+        </View>
+        <Pressable style={s.sendBtn} onPress={send} disabled={busy || !text.trim()}>
+          {busy ? <ActivityIndicator color="#0B141A" size="small" /> : <Ionicons name="send" size={20} color="#0B141A" />}
+        </Pressable>
+      </View>
+    </KeyboardAvoidingView>
+  );
+}
+
+/* ---------------- Calls (honest: coming soon) ---------------- */
+function CallsTab({ ctx }) {
+  const [menu, setMenu] = useState(false);
+  return (
+    <View style={{ flex: 1 }}>
+      <MainHeader title="Calls" onSearch={() => ctx.setTab('chats')} onMenu={() => setMenu(true)} />
+      <ScrollView contentContainerStyle={{ paddingBottom: 110 }}>
+        <SectionLabel>Favourites</SectionLabel>
+        <Pressable style={s.row} onPress={() => Alert.alert('BeraChat', 'Calls are coming soon — voice and video calling is not in this version yet.')}>
+          <View style={[s.roundBtn, { backgroundColor: C.accent }]}>
+            <Ionicons name="heart" size={22} color="#0B141A" />
+          </View>
+          <View style={[s.rowBody, s.rowDivider]}>
+            <Text style={s.rowTitle}>Add favourite</Text>
+            <Text style={s.rowPreview}>People you call often</Text>
+          </View>
+        </Pressable>
+        <SectionLabel>Recent</SectionLabel>
+        <EmptyState icon="call-outline" title="Calls are coming soon"
+          hint="Voice and video calls are not built yet in this version, so there is no call history. Chats, status, groups and channels work now." />
+      </ScrollView>
+      <Fab icon="call" onPress={() => Alert.alert('BeraChat', 'Calls are coming soon — not in this version yet.')} />
+      <MenuModal visible={menu} onClose={() => setMenu(false)} items={[
+        { label: 'Settings', onPress: () => ctx.setTab('you') },
+      ]} />
+    </View>
+  );
+}
+
+/* ---------------- You / Profile / Settings ---------------- */
+function SettingsRow({ icon, lib, title, subtitle, onPress, danger, right }) {
+  const Icon = lib === 'mci' ? MaterialCommunityIcons : Ionicons;
+  return (
+    <Pressable style={s.settingsRow} onPress={onPress} android_ripple={{ color: 'rgba(233,237,239,0.06)' }}>
+      <Icon name={icon} size={24} color={danger ? C.danger : C.muted} style={{ marginHorizontal: 4 }} />
+      <View style={{ flex: 1, marginLeft: 14 }}>
+        <Text style={[s.settingsTitle, danger && { color: C.danger }]}>{title}</Text>
+        {!!subtitle && <Text style={s.rowPreview} numberOfLines={1}>{subtitle}</Text>}
+      </View>
+      {right}
     </Pressable>
   );
 }
 
-function useUserSearch(api) {
-  const [q, setQ] = useState('');
-  const [results, setResults] = useState([]);
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    if (q.trim().length < 2) { setResults([]); return; }
-    const t = setTimeout(async () => {
-      setBusy(true);
-      try { setResults(asArray(await api.get(`/api/users/search?q=${encodeURIComponent(q.trim())}`), ['users', 'results'])); }
-      catch { setResults([]); } finally { setBusy(false); }
-    }, 350);
-    return () => clearTimeout(t);
-  }, [q, api]);
-  return { q, setQ, results, busy };
-}
-
-function NewChatScreen({ api, onBack, onOpenChat, onNavigate }) {
-  const { q, setQ, results, busy } = useUserSearch(api);
-  async function start(user) {
-    try {
-      const data = await api.post('/api/chats', { userId: user.id });
-      onOpenChat(data.chat || data);
-    } catch (e) { Alert.alert('BeraChat', e.message); }
-  }
+function YouTab({ ctx }) {
+  const { me, api, push } = ctx;
+  const [menu, setMenu] = useState(false);
   return (
     <View style={{ flex: 1 }}>
-      <Header title="New chat" onBack={onBack} />
-      <Pressable style={s.row} onPress={() => onNavigate('newGroup')}>
-        <View style={[s.roundBtn, { backgroundColor: C.accent }]}><Ionicons name="people" size={22} color="#0B141A" /></View>
-        <Text style={[s.rowTitle, { marginLeft: 12 }]}>New group</Text>
-      </Pressable>
-      <Pressable style={s.row} onPress={() => onNavigate('newChannel')}>
-        <View style={[s.roundBtn, { backgroundColor: C.accent }]}><MaterialCommunityIcons name="bullhorn" size={22} color="#0B141A" /></View>
-        <Text style={[s.rowTitle, { marginLeft: 12 }]}>New channel</Text>
-      </Pressable>
-      <Pressable style={s.row} onPress={() => onNavigate('contacts')}>
-        <View style={[s.roundBtn, { backgroundColor: C.accent }]}><Ionicons name="person-add" size={20} color="#0B141A" /></View>
-        <Text style={[s.rowTitle, { marginLeft: 12 }]}>Find contacts by phone number</Text>
-      </Pressable>
-      <View style={s.searchWrap}>
-        <Ionicons name="search" size={18} color={C.muted} />
-        <TextInput style={s.searchInput} placeholder="Search by username" placeholderTextColor={C.muted} value={q} onChangeText={setQ} autoCapitalize="none" autoFocus />
-        {busy && <ActivityIndicator color={C.accent} size="small" />}
-      </View>
-      <FlatList data={results} keyExtractor={(u) => String(u.id)} renderItem={({ item }) => <UserRow user={item} onPress={() => start(item)} />}
-        ListEmptyComponent={q.trim().length >= 2 && !busy ? <Text style={[s.hint, { textAlign: 'center', marginTop: 24 }]}>No BeraChat user found for “{q.trim()}”.</Text> : null} />
+      <MainHeader title="You" onMenu={() => setMenu(true)} />
+      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
+        <Pressable style={[s.row, { minHeight: 96 }]} onPress={() => push({ name: 'editProfile' })}
+          android_ripple={{ color: 'rgba(233,237,239,0.06)' }}>
+          <Avatar name={me?.name || me?.username} size={72} uri={api.abs(userAvatar(me))} />
+          <View style={{ flex: 1, marginLeft: 16 }}>
+            <Text style={{ color: C.text, fontSize: 22, fontWeight: '600' }} numberOfLines={1}>{me?.name || me?.username}</Text>
+            <Text style={[s.rowPreview, { fontSize: 15 }]} numberOfLines={1}>{me?.about || 'Hey there! I am using BeraChat.'}</Text>
+            <Text style={s.rowPreview} numberOfLines={1}>@{me?.username}{me?.phone ? ` · ${me.phone}` : ''}</Text>
+          </View>
+          <Pressable hitSlop={10} onPress={() => Share.share({ message: `Find me on BeraChat: @${me?.username}` })}>
+            <Ionicons name="qr-code-outline" size={24} color={C.accent} />
+          </Pressable>
+        </Pressable>
+        <View style={{ height: 1, backgroundColor: C.divider, marginVertical: 6 }} />
+        <SettingsRow icon="key-outline" title="Account" subtitle="Security, change number"
+          onPress={() => push({ name: 'editProfile' })} />
+        <SettingsRow icon="lock-closed-outline" title="Privacy" subtitle="Last seen, profile photo, about"
+          onPress={() => push({ name: 'privacy' })} />
+        <SettingsRow icon="star-outline" title="Starred messages" subtitle="Messages you starred"
+          onPress={() => push({ name: 'starred' })} />
+        <SettingsRow icon="notifications-outline" title="Notifications" subtitle="Message tones and alerts"
+          onPress={() => push({ name: 'notifications' })} />
+        <SettingsRow icon="chatbubbles-outline" title="Chats" subtitle="Theme, wallpaper, chat history"
+          onPress={() => push({ name: 'chatSettings' })} />
+        <SettingsRow icon="help-circle-outline" title="Help" subtitle="About BeraChat"
+          onPress={() => Alert.alert('BeraChat', 'BeraChat — messaging by Bera Tech.\nChats, groups, channels, status and broadcasts.')} />
+        <View style={{ height: 1, backgroundColor: C.divider, marginVertical: 6 }} />
+        <SettingsRow icon="log-out-outline" title="Log out" danger
+          onPress={() => Alert.alert('BeraChat', 'Log out of BeraChat on this phone?', [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Log out', style: 'destructive', onPress: ctx.logout },
+          ])} />
+        <Text style={[s.hint, { textAlign: 'center', marginTop: 24 }]}>BeraChat by Bera Tech</Text>
+      </ScrollView>
+      <MenuModal visible={menu} onClose={() => setMenu(false)} items={[
+        { label: 'Edit profile', onPress: () => push({ name: 'editProfile' }) },
+        { label: 'Starred messages', onPress: () => push({ name: 'starred' }) },
+      ]} />
     </View>
   );
 }
 
-function NewGroupScreen({ api, onBack, onOpenChat }) {
+function EditProfileScreen({ ctx, pop }) {
+  const { api, me, setMe } = ctx;
+  const [name, setName] = useState(me?.name || '');
+  const [about, setAbout] = useState(me?.about || '');
+  const [username, setUsername] = useState(me?.username || '');
+  const [phone, setPhone] = useState(me?.phone || '');
+  const [avatarUri, setAvatarUri] = useState(api.abs(userAvatar(me)));
+  const [busy, setBusy] = useState(false);
+
+  async function pickAvatar() {
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) return Alert.alert('BeraChat', 'Photo permission is needed to set a profile photo.');
+      const res = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.85, allowsEditing: true, aspect: [1, 1] });
+      if (res.canceled || !res.assets?.length) return;
+      setBusy(true);
+      const url = await api.upload(res.assets[0].uri, res.assets[0].mimeType || 'image/jpeg');
+      const data = await api.patch('/api/me', { avatarUrl: url, photoUrl: url });
+      const user = data.user || { ...me, photoUrl: url, avatarUrl: url };
+      setMe(user);
+      setAvatarUri(api.abs(url));
+    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+  }
+
+  async function save() {
+    setBusy(true);
+    try {
+      const payload = { name: name.trim(), about: about.trim() };
+      if (username.trim() && username.trim() !== me?.username) payload.username = username.trim();
+      if (phone.trim() && phone.trim() !== me?.phone) payload.phone = phone.trim();
+      const data = await api.patch('/api/me', payload);
+      setMe(data.user || { ...me, ...payload });
+      Alert.alert('BeraChat', 'Profile saved.');
+      pop();
+    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+  }
+
+  return (
+    <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled">
+      <ScreenHeader title="Profile" onBack={pop} />
+      <View style={{ alignItems: 'center', paddingVertical: 22 }}>
+        <Pressable onPress={pickAvatar}>
+          <Avatar name={me?.name || me?.username} size={128} uri={avatarUri} />
+          <View style={[s.plusBadge, { width: 40, height: 40, borderRadius: 20, right: 2, bottom: 2 }]}>
+            <Ionicons name="camera" size={20} color="#fff" />
+          </View>
+        </Pressable>
+      </View>
+      <View style={{ paddingHorizontal: 20 }}>
+        <Text style={s.label}>Name</Text>
+        <TextInput style={s.underlineField} value={name} onChangeText={setName} placeholder="Your name" placeholderTextColor={C.muted} />
+        <Text style={[s.hint, { fontSize: 13 }]}>This is not your username. This name will be visible to your BeraChat contacts.</Text>
+        <Text style={s.label}>About</Text>
+        <TextInput style={s.underlineField} value={about} onChangeText={setAbout} placeholder="Hey there! I am using BeraChat." placeholderTextColor={C.muted} />
+        <Text style={s.label}>Username</Text>
+        <TextInput style={s.underlineField} value={username} onChangeText={setUsername} autoCapitalize="none" autoCorrect={false} placeholder="username" placeholderTextColor={C.muted} />
+        <Text style={s.label}>Phone</Text>
+        <TextInput style={s.underlineField} value={phone} onChangeText={setPhone} keyboardType="phone-pad" placeholder="0712345678" placeholderTextColor={C.muted} />
+        <Pressable style={[s.primaryBtn, { marginTop: 18 }]} onPress={save} disabled={busy}>
+          {busy ? <ActivityIndicator color="#fff" /> : <Text style={s.primaryBtnText}>Save</Text>}
+        </Pressable>
+      </View>
+    </ScrollView>
+  );
+}
+
+const PRIVACY_OPTIONS = [['everyone', 'Everyone'], ['contacts', 'My contacts'], ['nobody', 'Nobody']];
+function PrivacyScreen({ ctx, pop }) {
+  const { api, me, setMe } = ctx;
+  const [privacy, setPrivacy] = useState(me?.privacy || { lastSeen: 'everyone', photo: 'everyone', about: 'everyone' });
+  const [editing, setEditing] = useState(null); // 'lastSeen' | 'photo' | 'about'
+
+  useEffect(() => {
+    AsyncStorage.getItem('berachat.privacy').then((v) => {
+      if (v && !me?.privacy) { try { setPrivacy(JSON.parse(v)); } catch { /* ignore */ } }
+    }).catch(() => {});
+  }, [me]);
+
+  async function choose(key, value) {
+    const next = { ...privacy, [key]: value };
+    setPrivacy(next);
+    setEditing(null);
+    AsyncStorage.setItem('berachat.privacy', JSON.stringify(next)).catch(() => {});
+    try {
+      const data = await api.patch('/api/me', { privacy: next });
+      if (data.user) setMe(data.user);
+    } catch { /* saved on this phone; server may not support privacy yet */ }
+  }
+
+  const label = (v) => PRIVACY_OPTIONS.find(([k]) => k === v)?.[1] || 'Everyone';
+  const rows = [
+    ['lastSeen', 'Last seen and online', 'eye-outline'],
+    ['photo', 'Profile photo', 'image-outline'],
+    ['about', 'About', 'information-circle-outline'],
+  ];
+  return (
+    <View style={{ flex: 1 }}>
+      <ScreenHeader title="Privacy" onBack={pop} />
+      <SectionLabel>Who can see my personal info</SectionLabel>
+      {rows.map(([key, title, icon]) => (
+        <SettingsRow key={key} icon={icon} title={title} subtitle={label(privacy[key])}
+          onPress={() => setEditing(key)} />
+      ))}
+      <Text style={[s.hint, { paddingHorizontal: 20, marginTop: 14 }]}>
+        If you don't share your last seen, you won't be able to see other people's last seen.
+      </Text>
+      <Modal visible={!!editing} transparent animationType="fade" onRequestClose={() => setEditing(null)}>
+        <Pressable style={s.modalBg} onPress={() => setEditing(null)}>
+          <Pressable style={s.actionSheet}>
+            <Text style={[s.rowTitle, { padding: 8 }]}>
+              {rows.find(([k]) => k === editing)?.[1]}
+            </Text>
+            {PRIVACY_OPTIONS.map(([value, text]) => (
+              <Pressable key={value} style={s.actionRow} onPress={() => choose(editing, value)}>
+                <Ionicons name={privacy[editing] === value ? 'radio-button-on' : 'radio-button-off'}
+                  size={22} color={privacy[editing] === value ? C.accent : C.muted} />
+                <Text style={s.actionText}>{text}</Text>
+              </Pressable>
+            ))}
+          </Pressable>
+        </Pressable>
+      </Modal>
+    </View>
+  );
+}
+
+function StarredScreen({ ctx, pop }) {
+  const { api, chats, me, openChat } = ctx;
+  const [items, setItems] = useState(null);
+  useEffect(() => {
+    (async () => {
+      try {
+        const data = await api.get('/api/starred');
+        const remote = asArray(data, ['messages', 'starred', 'results']);
+        const remoteIds = new Set(remote.map((m) => String(m.id)));
+        setItems([...remote, ...(ctx.localStarred || []).filter((m) => !remoteIds.has(String(m.id)))]);
+      } catch { setItems(ctx.localStarred || []); }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api]);
+  return (
+    <View style={{ flex: 1 }}>
+      <ScreenHeader title="Starred messages" onBack={pop} />
+      {items === null ? <ActivityIndicator color={C.accent} style={{ marginTop: 32 }} /> : (
+        <FlatList
+          data={items}
+          keyExtractor={(m, i) => String(m.id ?? i)}
+          renderItem={({ item: m }) => {
+            const chat = chats.find((c) => String(c.id) === String(m.chatId));
+            const sender = m.senderId === me.id ? 'You' : (senderOf(m, chat)?.name || chatTitle(chat, me) || 'Chat');
+            return (
+              <Pressable style={{ paddingHorizontal: 14, paddingVertical: 10 }}
+                onPress={() => chat && openChat(chat)}>
+                <View style={s.rowTop}>
+                  <Text style={{ color: C.text, fontSize: 15, fontWeight: '600' }} numberOfLines={1}>
+                    {sender}{chat && chat.type !== 'dm' ? ` · ${chatTitle(chat, me)}` : ''}
+                  </Text>
+                  <Text style={s.rowTime}>{fmtTime(m.createdAt)}</Text>
+                </View>
+                <View style={[s.bubble, { backgroundColor: m.senderId === me.id ? C.out : C.inc, alignSelf: 'flex-start', marginTop: 6 }]}>
+                  {m.type === 'image' && m.mediaUrl
+                    ? <Image source={{ uri: api.abs(m.mediaUrl) }} style={{ width: 200, height: 150, borderRadius: 6 }} resizeMode="cover" />
+                    : <Text style={s.msgText}>{msgPreview(m, me)}</Text>}
+                  <View style={s.metaRow}><Text style={s.meta}>{fmtClock(m.createdAt)}</Text></View>
+                </View>
+              </Pressable>
+            );
+          }}
+          ListEmptyComponent={(
+            <EmptyState icon="star-outline" title="No starred messages"
+              hint="Long-press a message and tap Star to keep it here." />
+          )}
+        />
+      )}
+    </View>
+  );
+}
+
+function ToggleSettingsScreen({ ctx, pop, kind }) {
+  const isNotif = kind === 'notifications';
+  const [on, setOn] = useState(true);
+  const key = isNotif ? 'berachat.notif' : 'berachat.wallpaperDots';
+  useEffect(() => {
+    AsyncStorage.getItem(key).then((v) => { if (v !== null) setOn(v === '1'); }).catch(() => {});
+  }, [key]);
+  function toggle(v) {
+    setOn(v);
+    AsyncStorage.setItem(key, v ? '1' : '0').catch(() => {});
+  }
+  return (
+    <View style={{ flex: 1 }}>
+      <ScreenHeader title={isNotif ? 'Notifications' : 'Chats'} onBack={pop} />
+      <SettingsRow
+        icon={isNotif ? 'notifications-outline' : 'image-outline'}
+        title={isNotif ? 'Message notifications' : 'Chat wallpaper pattern'}
+        subtitle={isNotif ? 'Show alerts for new messages' : 'Subtle pattern behind conversations'}
+        right={<Switch value={on} onValueChange={toggle} trackColor={{ true: C.accentDim, false: C.raised }} thumbColor={on ? C.accent : C.muted} />}
+      />
+      {isNotif && (
+        <Text style={[s.hint, { paddingHorizontal: 20, marginTop: 12 }]}>
+          Push notifications are not in this version yet — this setting is saved on this phone for when they arrive.
+        </Text>
+      )}
+    </View>
+  );
+}
+
+/* ---------------- Wallpaper ---------------- */
+function Wallpaper({ children }) {
+  const [dots, setDots] = useState(true);
+  useEffect(() => {
+    AsyncStorage.getItem('berachat.wallpaperDots')
+      .then((v) => { if (v !== null) setDots(v === '1'); }).catch(() => {});
+  }, []);
+  return (
+    <View style={{ flex: 1, backgroundColor: C.bg }}>
+      {dots && (
+        <View pointerEvents="none" style={{
+          position: 'absolute', top: 0, left: 0, right: 0, bottom: 0,
+          flexDirection: 'row', flexWrap: 'wrap', opacity: 0.5,
+        }}>
+          {Array.from({ length: 260 }).map((_, i) => (
+            <View key={i} style={{
+              width: 3, height: 3, borderRadius: 1.5, margin: 13,
+              backgroundColor: i % 7 === 0 ? 'rgba(0,168,132,0.10)' : 'rgba(233,237,239,0.045)',
+            }} />
+          ))}
+        </View>
+      )}
+      {children}
+    </View>
+  );
+}
+
+/* ---------------- New chat / contacts / pickers ---------------- */
+async function discoverPhones(api, phones) {
+  const unique = [...new Set(phones.map((p) => String(p).replace(/[^\d+]/g, '')).filter((p) => p.replace(/\D/g, '').length >= 7))];
+  const found = [];
+  for (let i = 0; i < unique.length; i += 200) {
+    const data = await api.post('/api/contacts/discover', { phones: unique.slice(i, i + 200) });
+    found.push(...asArray(data, ['users', 'matches', 'contacts', 'found']));
+  }
+  return found;
+}
+
+function NewChatScreen({ ctx, pop }) {
+  const { api, push, openChat } = ctx;
+  const { q, setQ, results, busy } = useUserSearch(api);
+  const [contacts, setContacts] = useState(null); // {onApp:[], invite:[{name,phone}]}
+  const [syncing, setSyncing] = useState(false);
+
+  async function start(user) {
+    try {
+      const data = await api.post('/api/chats', { userId: user.id });
+      openChat(data.chat || data);
+    } catch (e) { Alert.alert('BeraChat', e.message); }
+  }
+
+  async function syncContacts() {
+    setSyncing(true);
+    try {
+      const perm = await Contacts.requestPermissionsAsync();
+      if (perm.status !== 'granted') {
+        Alert.alert('BeraChat', 'Contacts permission is needed to find friends from your phone book. You can still search by username.');
+        return;
+      }
+      const { data } = await Contacts.getContactsAsync({
+        fields: [Contacts.Fields.Name, Contacts.Fields.PhoneNumbers],
+      });
+      const entries = [];
+      (data || []).forEach((c) => {
+        (c.phoneNumbers || []).forEach((p) => {
+          if (p.number) entries.push({ name: c.name || p.number, phone: p.number });
+        });
+      });
+      if (!entries.length) {
+        setContacts({ onApp: [], invite: [] });
+        Alert.alert('BeraChat', 'No phone numbers found in your contacts.');
+        return;
+      }
+      const found = await discoverPhones(api, entries.map((e) => e.phone));
+      const foundPhones = new Set(found.map((u) => String(u.phone || '').replace(/\D/g, '').slice(-9)));
+      const invite = entries.filter((e) => !foundPhones.has(e.phone.replace(/\D/g, '').slice(-9)));
+      // de-dupe invite list by number
+      const seen = new Set();
+      setContacts({
+        onApp: found,
+        invite: invite.filter((e) => {
+          const k = e.phone.replace(/\D/g, '').slice(-9);
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        }).slice(0, 100),
+      });
+    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setSyncing(false); }
+  }
+
+  const header = (
+    <View>
+      <Pressable style={s.row} onPress={() => push({ name: 'newGroup' })}>
+        <View style={[s.roundBtn, { backgroundColor: C.accent }]}><Ionicons name="people" size={22} color="#0B141A" /></View>
+        <View style={[s.rowBody, s.rowDivider]}><Text style={s.rowTitle}>New group</Text></View>
+      </Pressable>
+      <Pressable style={s.row} onPress={() => push({ name: 'newBroadcast' })}>
+        <View style={[s.roundBtn, { backgroundColor: C.accent }]}><MaterialCommunityIcons name="broadcast" size={22} color="#0B141A" /></View>
+        <View style={[s.rowBody, s.rowDivider]}><Text style={s.rowTitle}>New broadcast</Text></View>
+      </Pressable>
+      <Pressable style={s.row} onPress={() => push({ name: 'newChannel' })}>
+        <View style={[s.roundBtn, { backgroundColor: C.accent }]}><Ionicons name="megaphone" size={22} color="#0B141A" /></View>
+        <View style={[s.rowBody, s.rowDivider]}><Text style={s.rowTitle}>New channel</Text></View>
+      </Pressable>
+      <Pressable style={s.row} onPress={syncContacts}>
+        <View style={[s.roundBtn, { backgroundColor: C.accent }]}>
+          {syncing ? <ActivityIndicator color="#0B141A" size="small" /> : <Ionicons name="person-add" size={22} color="#0B141A" />}
+        </View>
+        <View style={[s.rowBody, s.rowDivider]}>
+          <Text style={s.rowTitle}>Find contacts from phone book</Text>
+          <Text style={s.rowPreview}>See who is already on BeraChat</Text>
+        </View>
+      </Pressable>
+      <View style={{ paddingHorizontal: 12 }}>
+        <SearchPill value={q} onChangeText={setQ} placeholder="Search by username" />
+      </View>
+      {busy && <ActivityIndicator color={C.accent} style={{ marginTop: 10 }} />}
+      {q.trim().length >= 2 && <SectionLabel>Search results</SectionLabel>}
+      {contacts && q.trim().length < 2 && <SectionLabel>Contacts on BeraChat</SectionLabel>}
+    </View>
+  );
+
+  const searching = q.trim().length >= 2;
+  return (
+    <View style={{ flex: 1 }}>
+      <ScreenHeader title="New chat" onBack={pop}
+        right={<IconBtn name="ellipsis-vertical" onPress={() => push({ name: 'contacts' })} />} />
+      <FlatList
+        data={searching ? results : contacts?.onApp || []}
+        keyExtractor={(u, i) => String(u.id ?? i)}
+        ListHeaderComponent={header}
+        renderItem={({ item }) => <UserRow user={item} api={api} onPress={() => start(item)} />}
+        ListFooterComponent={!searching && contacts?.invite?.length ? (
+          <View>
+            <SectionLabel>Invite to BeraChat</SectionLabel>
+            {contacts.invite.map((e) => (
+              <Pressable key={e.phone} style={s.row}
+                onPress={() => Share.share({ message: `Chat with me on BeraChat! Download it and find me there.` })}>
+                <Avatar name={e.name} size={49} />
+                <View style={[s.rowBody, s.rowDivider]}>
+                  <Text style={s.rowTitle} numberOfLines={1}>{e.name}</Text>
+                  <Text style={s.rowPreview} numberOfLines={1}>{e.phone}</Text>
+                </View>
+                <Text style={{ color: C.accent, fontWeight: '600', fontSize: 14 }}>Invite</Text>
+              </Pressable>
+            ))}
+          </View>
+        ) : null}
+        ListEmptyComponent={
+          searching && !busy
+            ? <Text style={[s.hint, { textAlign: 'center', marginTop: 24 }]}>No BeraChat user found for “{q.trim()}”.</Text>
+            : contacts && !contacts.onApp.length
+              ? <Text style={[s.hint, { textAlign: 'center', marginTop: 24, paddingHorizontal: 24 }]}>None of your contacts are on BeraChat yet. Invite them below, or search by username.</Text>
+              : null
+        }
+        contentContainerStyle={{ paddingBottom: 40 }}
+      />
+    </View>
+  );
+}
+
+/* Manual paste fallback for contact discovery. */
+function ContactsScreen({ ctx, pop }) {
+  const { api, openChat } = ctx;
+  const [text, setText] = useState('');
+  const [found, setFound] = useState(null);
+  const [busy, setBusy] = useState(false);
+  async function discover() {
+    const phones = text.split(/[\s,;]+/).map((p) => p.trim()).filter(Boolean);
+    if (!phones.length) return Alert.alert('BeraChat', 'Paste at least one phone number.');
+    setBusy(true);
+    try { setFound(await discoverPhones(api, phones)); }
+    catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+  }
+  async function start(user) {
+    try {
+      const data = await api.post('/api/chats', { userId: user.id });
+      openChat(data.chat || data);
+    } catch (e) { Alert.alert('BeraChat', e.message); }
+  }
+  return (
+    <View style={{ flex: 1 }}>
+      <ScreenHeader title="Find contacts" onBack={pop} />
+      <View style={{ padding: 16, paddingBottom: 4 }}>
+        <Text style={s.hint}>Paste phone numbers (one per line, or separated by commas) to see who is on BeraChat.</Text>
+        <TextInput style={[s.field, { minHeight: 110, textAlignVertical: 'top' }]}
+          placeholder={'0712345678\n+254722000000'} placeholderTextColor={C.muted}
+          value={text} onChangeText={setText} multiline keyboardType="phone-pad" />
+        <Pressable style={s.primaryBtn} onPress={discover} disabled={busy}>
+          {busy ? <ActivityIndicator color="#fff" /> : <Text style={s.primaryBtnText}>Check who's on BeraChat</Text>}
+        </Pressable>
+      </View>
+      {found !== null && (
+        <FlatList data={found} keyExtractor={(u, i) => String(u.id ?? i)}
+          renderItem={({ item }) => (
+            <UserRow user={item} api={api} subtitle={item.phone ? `${item.phone} · @${item.username}` : undefined} onPress={() => start(item)} />
+          )}
+          ListEmptyComponent={<Text style={[s.hint, { textAlign: 'center', marginTop: 24 }]}>None of those numbers are on BeraChat yet.</Text>} />
+      )}
+    </View>
+  );
+}
+
+/* Multi-select member picker (username search + phone-book matches). */
+function MemberPicker({ ctx, picked, setPicked }) {
+  const { api } = ctx;
+  const { q, setQ, results, busy } = useUserSearch(api);
+  const [contactUsers, setContactUsers] = useState([]);
+  const toggle = (user) => setPicked((p) => {
+    const n = { ...p };
+    if (n[user.id]) delete n[user.id]; else n[user.id] = user;
+    return n;
+  });
+  async function loadContacts() {
+    try {
+      const perm = await Contacts.requestPermissionsAsync();
+      if (perm.status !== 'granted') return Alert.alert('BeraChat', 'Contacts permission was not granted.');
+      const { data } = await Contacts.getContactsAsync({ fields: [Contacts.Fields.Name, Contacts.Fields.PhoneNumbers] });
+      const phones = [];
+      (data || []).forEach((c) => (c.phoneNumbers || []).forEach((p) => p.number && phones.push(p.number)));
+      setContactUsers(await discoverPhones(api, phones));
+    } catch (e) { Alert.alert('BeraChat', e.message); }
+  }
+  const pickedList = Object.values(picked);
+  const list = q.trim().length >= 2 ? results : contactUsers;
+  return (
+    <View style={{ flex: 1 }}>
+      {pickedList.length > 0 && (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}
+          contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 10, gap: 14 }}>
+          {pickedList.map((u) => (
+            <Pressable key={String(u.id)} onPress={() => toggle(u)} style={{ alignItems: 'center', width: 60 }}>
+              <View>
+                <Avatar name={u.name || u.username} size={49} uri={api.abs(userAvatar(u))} />
+                <View style={[s.plusBadge, { backgroundColor: C.muted }]}>
+                  <Ionicons name="close" size={13} color="#0B141A" />
+                </View>
+              </View>
+              <Text style={{ color: C.text, fontSize: 12, marginTop: 4 }} numberOfLines={1}>{(u.name || u.username).split(' ')[0]}</Text>
+            </Pressable>
+          ))}
+        </ScrollView>
+      )}
+      <View style={{ paddingHorizontal: 12 }}>
+        <SearchPill value={q} onChangeText={setQ} placeholder="Search by username" />
+      </View>
+      {busy && <ActivityIndicator color={C.accent} style={{ marginTop: 8 }} />}
+      <FlatList
+        data={list}
+        keyExtractor={(u) => String(u.id)}
+        renderItem={({ item }) => (
+          <UserRow user={item} api={api} selected={!!picked[item.id]} onPress={() => toggle(item)} />
+        )}
+        ListEmptyComponent={q.trim().length < 2 ? (
+          <Pressable style={s.row} onPress={loadContacts}>
+            <View style={[s.roundBtn, { backgroundColor: C.accent }]}>
+              <Ionicons name="people" size={22} color="#0B141A" />
+            </View>
+            <View style={[s.rowBody, s.rowDivider]}>
+              <Text style={s.rowTitle}>Add from phone contacts</Text>
+              <Text style={s.rowPreview}>Show contacts who are on BeraChat</Text>
+            </View>
+          </Pressable>
+        ) : !busy ? (
+          <Text style={[s.hint, { textAlign: 'center', marginTop: 24 }]}>No user found for “{q.trim()}”.</Text>
+        ) : null}
+      />
+    </View>
+  );
+}
+
+function NewGroupScreen({ ctx, pop }) {
+  const { api, openChat } = ctx;
   const [name, setName] = useState('');
   const [picked, setPicked] = useState({});
-  const { q, setQ, results, busy } = useUserSearch(api);
   const memberIds = Object.keys(picked);
   async function create() {
     if (!name.trim()) return Alert.alert('BeraChat', 'Give the group a name.');
     if (!memberIds.length) return Alert.alert('BeraChat', 'Pick at least one member.');
     try {
       const data = await api.post('/api/groups', { name: name.trim(), memberIds });
-      onOpenChat(data.chat || data.group || data);
+      openChat(data.chat || data.group || data);
     } catch (e) { Alert.alert('BeraChat', e.message); }
   }
   return (
     <View style={{ flex: 1 }}>
-      <Header title="New group" subtitle={memberIds.length ? `${memberIds.length} selected` : 'Add members'} onBack={onBack}
-        right={<Pressable onPress={create} hitSlop={8}><Text style={{ color: C.accent, fontWeight: '700', fontSize: 16 }}>Create</Text></Pressable>} />
-      <TextInput style={[s.field, { margin: 14 }]} placeholder="Group name" placeholderTextColor={C.muted} value={name} onChangeText={setName} />
-      <View style={s.searchWrap}>
-        <Ionicons name="search" size={18} color={C.muted} />
-        <TextInput style={s.searchInput} placeholder="Search members by username" placeholderTextColor={C.muted} value={q} onChangeText={setQ} autoCapitalize="none" />
-        {busy && <ActivityIndicator color={C.accent} size="small" />}
+      <ScreenHeader title="New group" subtitle={memberIds.length ? `${memberIds.length} selected` : 'Add members'} onBack={pop} />
+      <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingTop: 14, gap: 14 }}>
+        <View style={[s.roundBtn, { backgroundColor: C.raised }]}>
+          <Ionicons name="camera" size={22} color={C.muted} />
+        </View>
+        <TextInput style={[s.underlineField, { flex: 1, marginBottom: 0 }]} placeholder="Group name"
+          placeholderTextColor={C.muted} value={name} onChangeText={setName} maxLength={100} />
       </View>
-      <FlatList data={results} keyExtractor={(u) => String(u.id)}
-        renderItem={({ item }) => (
-          <UserRow user={item} selected={!!picked[item.id]}
-            onPress={() => setPicked((p) => { const n = { ...p }; if (n[item.id]) delete n[item.id]; else n[item.id] = item; return n; })} />
-        )} />
+      <MemberPicker ctx={ctx} picked={picked} setPicked={setPicked} />
+      {memberIds.length > 0 && name.trim() !== '' && (
+        <Fab icon="checkmark" onPress={create} />
+      )}
     </View>
   );
 }
 
-function NewChannelScreen({ api, onBack, onOpenChat }) {
+function NewBroadcastScreen({ ctx, pop }) {
+  const { api, push, replace } = ctx;
+  const [name, setName] = useState('');
+  const [picked, setPicked] = useState({});
+  const memberIds = Object.keys(picked);
+  async function create() {
+    if (!memberIds.length) return Alert.alert('BeraChat', 'Pick at least one recipient.');
+    try {
+      const data = await api.post('/api/broadcasts', {
+        name: name.trim() || `Broadcast (${memberIds.length})`,
+        memberIds,
+        recipientIds: memberIds,
+      });
+      const b = data.broadcast || data.list || data;
+      replace({ name: 'broadcast', broadcast: { ...b, members: Object.values(picked) } });
+    } catch (e) { Alert.alert('BeraChat', e.message); }
+  }
+  return (
+    <View style={{ flex: 1 }}>
+      <ScreenHeader title="New broadcast" subtitle={memberIds.length ? `${memberIds.length} recipients` : 'Add recipients'} onBack={pop} />
+      <View style={{ paddingHorizontal: 16, paddingTop: 14 }}>
+        <TextInput style={s.underlineField} placeholder="Broadcast list name (optional)"
+          placeholderTextColor={C.muted} value={name} onChangeText={setName} maxLength={60} />
+      </View>
+      <MemberPicker ctx={ctx} picked={picked} setPicked={setPicked} />
+      {memberIds.length > 0 && <Fab icon="checkmark" onPress={create} />}
+    </View>
+  );
+}
+
+function NewChannelScreen({ ctx, pop }) {
+  const { api, openChat } = ctx;
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [busy, setBusy] = useState(false);
@@ -365,75 +1900,36 @@ function NewChannelScreen({ api, onBack, onOpenChat }) {
     setBusy(true);
     try {
       const data = await api.post('/api/channels', { name: name.trim(), description: description.trim() });
-      onOpenChat(data.chat || data.channel || data);
+      openChat(data.chat || data.channel || data);
     } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
   }
   return (
-    <View style={{ flex: 1 }}>
-      <Header title="New channel" onBack={onBack} />
-      <View style={{ padding: 16 }}>
-        <Text style={s.hint}>Only you (the admin) can post. Anyone can join and read.</Text>
-        <TextInput style={s.field} placeholder="Channel name" placeholderTextColor={C.muted} value={name} onChangeText={setName} />
-        <TextInput style={[s.field, { minHeight: 80, textAlignVertical: 'top' }]} placeholder="Description (optional)" placeholderTextColor={C.muted} value={description} onChangeText={setDescription} multiline />
-        <Pressable style={s.primaryBtn} onPress={create} disabled={busy}>
-          {busy ? <ActivityIndicator color="#0B141A" /> : <Text style={s.primaryBtnText}>Create channel</Text>}
+    <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled">
+      <ScreenHeader title="New channel" onBack={pop} />
+      <View style={{ alignItems: 'center', paddingVertical: 24 }}>
+        <View style={{ width: 96, height: 96, borderRadius: 48, backgroundColor: C.raised, alignItems: 'center', justifyContent: 'center' }}>
+          <Ionicons name="megaphone-outline" size={42} color={C.muted} />
+        </View>
+      </View>
+      <View style={{ paddingHorizontal: 20 }}>
+        <Text style={s.label}>Channel name</Text>
+        <TextInput style={s.underlineField} placeholder="e.g. Bera Tech updates" placeholderTextColor={C.muted}
+          value={name} onChangeText={setName} maxLength={100} />
+        <Text style={s.label}>Description</Text>
+        <TextInput style={[s.underlineField, { minHeight: 64, textAlignVertical: 'top' }]}
+          placeholder="What is this channel about? (optional)" placeholderTextColor={C.muted}
+          value={description} onChangeText={setDescription} multiline maxLength={500} />
+        <Text style={s.hint}>Only you (the admin) can post. Anyone can follow and read.</Text>
+        <Pressable style={[s.primaryBtn, { marginTop: 10 }]} onPress={create} disabled={busy}>
+          {busy ? <ActivityIndicator color="#fff" /> : <Text style={s.primaryBtnText}>Create channel</Text>}
         </Pressable>
       </View>
-    </View>
+    </ScrollView>
   );
 }
 
-function ContactsScreen({ api, onBack, onOpenChat }) {
-  const [text, setText] = useState('');
-  const [found, setFound] = useState(null);
-  const [busy, setBusy] = useState(false);
-  async function discover() {
-    const phones = text.split(/[\s,;]+/).map((p) => p.trim()).filter(Boolean);
-    if (!phones.length) return Alert.alert('BeraChat', 'Paste at least one phone number.');
-    setBusy(true);
-    try {
-      const data = await api.post('/api/contacts/discover', { phones });
-      setFound(asArray(data, ['users', 'matches', 'contacts', 'found']));
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
-  }
-  async function start(user) {
-    try {
-      const data = await api.post('/api/chats', { userId: user.id });
-      onOpenChat(data.chat || data);
-    } catch (e) { Alert.alert('BeraChat', e.message); }
-  }
-  return (
-    <View style={{ flex: 1 }}>
-      <Header title="Find contacts" onBack={onBack} />
-      <View style={{ padding: 16, paddingBottom: 4 }}>
-        <Text style={s.hint}>
-          Paste phone numbers (one per line, or separated by commas) to see who is on BeraChat.
-          Reading your phone's address book directly is not in this version yet — manual paste only.
-        </Text>
-        <TextInput style={[s.field, { minHeight: 110, textAlignVertical: 'top' }]} placeholder={'0712345678\n+254722000000'}
-          placeholderTextColor={C.muted} value={text} onChangeText={setText} multiline keyboardType="phone-pad" />
-        <Pressable style={s.primaryBtn} onPress={discover} disabled={busy}>
-          {busy ? <ActivityIndicator color="#0B141A" /> : <Text style={s.primaryBtnText}>Check who's on BeraChat</Text>}
-        </Pressable>
-      </View>
-      {found !== null && (
-        <FlatList data={found} keyExtractor={(u, i) => String(u.id ?? i)}
-          renderItem={({ item }) => <UserRow user={item} subtitle={item.phone ? `${item.phone} · @${item.username}` : undefined} onPress={() => start(item)} />}
-          ListEmptyComponent={<Text style={[s.hint, { textAlign: 'center', marginTop: 24 }]}>None of those numbers are on BeraChat yet.</Text>} />
-      )}
-    </View>
-  );
-}
-
-// ---------- Conversation ----------
-function Ticks({ msg }) {
-  const st = msg.status || (msg.readBy?.length ? 'read' : 'delivered');
-  if (st === 'read') return <Text style={[s.tick, { color: C.blue }]}>✓✓</Text>;
-  if (st === 'delivered') return <Text style={s.tick}>✓✓</Text>;
-  return <Text style={s.tick}>✓</Text>;
-}
-
-function VoiceNote({ uri, mine }) {
+/* ---------------- Conversation ---------------- */
+function VoiceNote({ uri, mine, avatarUri, name }) {
   const player = useAudioPlayer(uri ? { uri } : null);
   const [playing, setPlaying] = useState(false);
   useEffect(() => {
@@ -446,89 +1942,174 @@ function VoiceNote({ uri, mine }) {
     try {
       await setAudioModeAsync({ playsInSilentMode: true });
       if (playing) { player.pause(); setPlaying(false); }
-      else { if (player.currentTime > 0 && player.duration && player.currentTime >= player.duration) await player.seekTo(0); player.play(); setPlaying(true); }
+      else {
+        if (player.currentTime > 0 && player.duration && player.currentTime >= player.duration) await player.seekTo(0);
+        player.play(); setPlaying(true);
+      }
     } catch (e) { Alert.alert('BeraChat', `Could not play voice note: ${e.message}`); }
   }
   return (
     <Pressable style={s.voiceRow} onPress={toggle}>
-      <Ionicons name={playing ? 'pause-circle' : 'play-circle'} size={36} color={mine ? '#D9FDD3' : C.accent} />
+      <View>
+        <Avatar name={name} size={40} uri={avatarUri} />
+        <View style={{ position: 'absolute', right: -3, bottom: -3, backgroundColor: mine ? C.out : C.inc, borderRadius: 9 }}>
+          <MaterialCommunityIcons name="microphone" size={16} color={C.accent} />
+        </View>
+      </View>
+      <Ionicons name={playing ? 'pause' : 'play'} size={28} color={mine ? '#D9FDD3' : C.text} />
       <View style={s.voiceBars}>
-        {[10, 18, 8, 22, 14, 26, 12, 20, 9, 16, 24, 11, 18, 8, 14].map((h, i) => (
-          <View key={i} style={{ width: 3, height: h, borderRadius: 2, backgroundColor: mine ? '#A7C4BC' : C.muted }} />
+        {[8, 14, 20, 10, 24, 16, 26, 12, 18, 9, 22, 14, 25, 11, 17, 8, 20, 13, 23, 10, 15, 19, 9, 12].map((h, i) => (
+          <View key={i} style={{ width: 3, height: h, borderRadius: 2, backgroundColor: mine ? 'rgba(217,253,211,0.65)' : C.muted }} />
         ))}
       </View>
-      <MaterialCommunityIcons name="microphone" size={18} color={C.muted} />
     </Pressable>
   );
 }
 
-function Bubble({ msg, me, api, showSender, onLongPress }) {
-  const mine = msg.senderId === me.id || msg.sender?.id === me.id;
+function Bubble({ msg, chat, ctx, replyMsg, groupedPrev, onLongPress, onReply, tickStatus }) {
+  const { me, api } = ctx;
+  const mine = msg.senderId === me.id;
+  const sender = senderOf(msg, chat);
   const reactions = msg.reactions || [];
   const counts = {};
   reactions.forEach((r) => { counts[r.emoji] = (counts[r.emoji] || 0) + 1; });
+  const showSender = !mine && !groupedPrev && (chat.type === 'group' || chat.type === 'channel') && sender?.name;
+  const tail = !groupedPrev;
+
+  const tx = useRef(new Animated.Value(0)).current;
+  const replyRef = useRef(onReply);
+  replyRef.current = onReply;
+  const pan = useRef(PanResponder.create({
+    onMoveShouldSetPanResponder: (_, g) => g.dx > 12 && Math.abs(g.dx) > Math.abs(g.dy) * 1.6,
+    onPanResponderMove: (_, g) => { tx.setValue(Math.max(0, Math.min(g.dx, 72))); },
+    onPanResponderRelease: (_, g) => {
+      if (g.dx > 52) replyRef.current();
+      Animated.spring(tx, { toValue: 0, useNativeDriver: true, bounciness: 4 }).start();
+    },
+    onPanResponderTerminate: () => Animated.spring(tx, { toValue: 0, useNativeDriver: true }).start(),
+  })).current;
+
   return (
-    <View style={[s.bubbleWrap, mine ? { alignItems: 'flex-end' } : { alignItems: 'flex-start' }]}>
-      <Pressable onLongPress={() => onLongPress(msg)} delayLongPress={300}
-        style={[s.bubble, { backgroundColor: mine ? C.out : C.inc, borderTopRightRadius: mine ? 2 : 10, borderTopLeftRadius: mine ? 10 : 2 }]}>
-        {showSender && !mine && !!msg.sender?.name && <Text style={s.senderName}>{msg.sender.name}</Text>}
-        {!!msg.replyTo && (
-          <View style={s.quote}>
-            <Text style={s.quoteName}>{msg.replyTo.sender?.name || 'Message'}</Text>
-            <Text style={s.quoteBody} numberOfLines={2}>
-              {msg.replyTo.deleted ? 'This message was deleted' : msg.replyTo.type === 'image' ? '📷 Photo' : msg.replyTo.type === 'audio' ? '🎤 Voice message' : msg.replyTo.body}
-            </Text>
-          </View>
-        )}
-        {msg.deleted ? (
-          <Text style={[s.msgText, { fontStyle: 'italic', color: C.muted }]}>🚫 This message was deleted</Text>
-        ) : msg.type === 'image' && msg.mediaUrl ? (
-          <>
-            <Image source={{ uri: api.abs(msg.mediaUrl) }} style={s.msgImage} resizeMode="cover" />
-            {!!msg.body && <Text style={s.msgText}>{msg.body}</Text>}
-          </>
-        ) : msg.type === 'audio' && msg.mediaUrl ? (
-          <VoiceNote uri={api.abs(msg.mediaUrl)} mine={mine} />
-        ) : (
-          <Text style={s.msgText}>{msg.body}</Text>
-        )}
-        <View style={s.metaRow}>
-          {!!msg.edited && !msg.deleted && <Text style={s.meta}>edited</Text>}
-          <Text style={s.meta}>{fmtClock(msg.createdAt)}</Text>
-          {mine && !msg.deleted && <Ticks msg={msg} />}
+    <View style={[s.bubbleWrap, mine ? { alignItems: 'flex-end' } : { alignItems: 'flex-start' },
+      { marginTop: groupedPrev ? 2 : 10 }]}>
+      <Animated.View style={{ transform: [{ translateX: tx }], maxWidth: '80%' }} {...pan.panHandlers}>
+        <View style={{
+          position: 'absolute', left: -38, top: '50%', marginTop: -14, width: 28, height: 28, borderRadius: 14,
+          backgroundColor: C.raised, alignItems: 'center', justifyContent: 'center',
+        }}>
+          <Ionicons name="arrow-undo" size={15} color={C.text} />
         </View>
-      </Pressable>
+        <Pressable onLongPress={() => onLongPress(msg)} delayLongPress={320}
+          style={[s.bubble, {
+            backgroundColor: mine ? C.out : C.inc,
+            borderTopRightRadius: mine && tail ? 0 : 8,
+            borderTopLeftRadius: !mine && tail ? 0 : 8,
+            padding: msg.type === 'image' && msg.mediaUrl && !msg.deleted ? 3 : undefined,
+            paddingHorizontal: msg.type === 'image' && msg.mediaUrl && !msg.deleted ? 3 : 8,
+            paddingTop: msg.type === 'image' && msg.mediaUrl && !msg.deleted ? 3 : 6,
+            paddingBottom: msg.type === 'image' && msg.mediaUrl && !msg.deleted ? 3 : 6,
+          }]}>
+          {!!showSender && <Text style={[s.senderName, { color: nameColor(sender.name) }]}>{sender.name}</Text>}
+          {!!msg.forwarded && !msg.deleted && (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, marginBottom: 2 }}>
+              <Ionicons name="arrow-redo" size={12} color={C.muted} style={{ transform: [{ scaleX: -1 }] }} />
+              <Text style={{ color: C.muted, fontSize: 12.5, fontStyle: 'italic' }}>Forwarded</Text>
+            </View>
+          )}
+          {!!replyMsg && (
+            <View style={s.quote}>
+              <Text style={s.quoteName} numberOfLines={1}>
+                {replyMsg.senderId === me.id ? 'You' : senderOf(replyMsg, chat)?.name || 'Message'}
+              </Text>
+              <Text style={s.quoteBody} numberOfLines={2}>{msgPreview(replyMsg, me)}</Text>
+            </View>
+          )}
+          {msg.deleted ? (
+            <Text style={[s.msgText, { fontStyle: 'italic', color: C.muted }]}>🚫 This message was deleted</Text>
+          ) : msg.type === 'image' && msg.mediaUrl ? (
+            <>
+              <Image source={{ uri: api.abs(msg.mediaUrl) }} style={s.msgImage} resizeMode="cover" />
+              {!!msg.body && <Text style={[s.msgText, { paddingHorizontal: 5, paddingTop: 4 }]}>{msg.body}</Text>}
+            </>
+          ) : msg.type === 'video' && msg.mediaUrl ? (
+            <View style={{ width: 240, height: 240, borderRadius: 6, overflow: 'hidden', backgroundColor: '#000' }}>
+              <StatusVideo uri={api.abs(msg.mediaUrl)} paused />
+              {!!msg.body && <Text style={[s.msgText, { padding: 6 }]}>{msg.body}</Text>}
+            </View>
+          ) : msg.type === 'audio' && msg.mediaUrl ? (
+            <VoiceNote uri={api.abs(msg.mediaUrl)} mine={mine}
+              name={mine ? me.name : sender?.name} avatarUri={api.abs(userAvatar(mine ? me : sender))} />
+          ) : (
+            <Text style={s.msgText}>{msg.body}</Text>
+          )}
+          <View style={[s.metaRow, msg.type === 'image' && !msg.body && !msg.deleted
+            ? { position: 'absolute', right: 8, bottom: 7, backgroundColor: 'rgba(0,0,0,0.45)', borderRadius: 8, paddingHorizontal: 5, paddingVertical: 1 }
+            : null]}>
+            {!!(msg.editedAt || msg.edited) && !msg.deleted && <Text style={s.meta}>edited</Text>}
+            {msg.starred && <Ionicons name="star" size={11} color={C.tick} />}
+            {msg.pinned && <MaterialCommunityIcons name="pin" size={11} color={C.tick} style={{ transform: [{ rotate: '45deg' }] }} />}
+            <Text style={[s.meta, msg.type === 'image' && !msg.body && { color: '#fff' }]}>{fmtClock(msg.createdAt)}</Text>
+            {mine && !msg.deleted && <Ticks status={tickStatus} size={11} />}
+          </View>
+        </Pressable>
+      </Animated.View>
       {Object.keys(counts).length > 0 && (
-        <View style={[s.reactPill, mine ? { marginRight: 6 } : { marginLeft: 6 }]}>
-          <Text style={{ fontSize: 13 }}>{Object.entries(counts).map(([e, n]) => (n > 1 ? `${e} ${n}` : e)).join(' ')}</Text>
+        <View style={[s.reactPill, mine ? { marginRight: 8 } : { marginLeft: 8 }]}>
+          <Text style={{ fontSize: 13, color: C.text }}>
+            {Object.entries(counts).map(([e, n]) => (n > 1 ? `${e} ${n}` : e)).join(' ')}
+          </Text>
         </View>
       )}
     </View>
   );
 }
 
-function ConversationScreen({ api, me, chat, wsEvent, typingUsers, presence, sendTyping, onBack, onChatUpdated }) {
+function ConversationScreen({ ctx, pop, chat: initialChat }) {
+  const { api, me, wsEvent, typingUsers, presence, sendTyping, push } = ctx;
+  const [chat, setChat] = useState(initialChat);
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(true);
   const [text, setText] = useState('');
   const [replyTo, setReplyTo] = useState(null);
   const [editing, setEditing] = useState(null);
   const [actionMsg, setActionMsg] = useState(null);
+  const [forwardMsg, setForwardMsg] = useState(null);
   const [sending, setSending] = useState(false);
   const [recording, setRecording] = useState(false);
-  const [joined, setJoined] = useState(chat.isMember !== false);
+  const [recordSecs, setRecordSecs] = useState(0);
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQ, setSearchQ] = useState('');
+  const [searchIdx, setSearchIdx] = useState(0);
+  const [readAt, setReadAt] = useState(null);
+  const [deliveredIds, setDeliveredIds] = useState({});
+  const [joined, setJoined] = useState(
+    initialChat.isMember !== false
+    && (initialChat.members ? initialChat.members.some((m) => uid(memberUser(m)) === me.id) : true),
+  );
   const listRef = useRef(null);
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
 
   const isChannel = chat.type === 'channel';
-  const isAdmin = chat.myRole === 'admin' || chat.ownerId === me.id || chat.adminId === me.id;
+  const isGroup = chat.type === 'group';
+  const myMember = (chat.members || []).find((m) => uid(memberUser(m)) === me.id);
+  const isAdmin = ['owner', 'admin'].includes(myMember?.role) || chat.ownerId === me.id || chat.adminId === me.id || chat.myRole === 'admin';
   const canPost = joined && (!isChannel || isAdmin);
   const typing = (typingUsers[chat.id] || []).filter((id) => id !== me.id);
-  const otherId = chat.otherUser?.id;
+  const peer = chatPeer(chat, me);
+  const peerOnline = presence[peer?.id] === 'online' || presence[peer?.id] === true || peer?.online;
+  const memberNames = (chat.members || []).map((m) => {
+    const u = memberUser(m);
+    return uid(u) === me.id ? 'You' : (u.name || u.username || '').split(' ')[0];
+  }).filter(Boolean);
   const subtitle = typing.length ? 'typing…'
-    : isChannel ? (chat.description || 'Channel')
-    : chat.type === 'group' ? `${chat.members?.length || ''} members`.trim()
-    : presence[otherId] === 'online' || presence[otherId] === true ? 'online' : '';
+    : isChannel ? `${chat.memberCount ?? chat.members?.length ?? ''} followers`.trim()
+    : isGroup ? memberNames.join(', ')
+    : chat.type === 'saved' ? 'Message yourself'
+    : peerOnline ? 'online'
+    : fmtLastSeen(presence[peer?.id]?.lastSeenAt || peer?.lastSeenAt);
 
   const markRead = useCallback(() => { api.post(`/api/chats/${chat.id}/read`).catch(() => {}); }, [api, chat.id]);
 
@@ -540,39 +2121,57 @@ function ConversationScreen({ api, me, chat, wsEvent, typingUsers, presence, sen
         markRead();
       } catch (e) { Alert.alert('BeraChat', e.message); } finally { setLoading(false); }
     })();
-  }, [api, chat.id, markRead]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chat.id]);
+
+  useEffect(() => {
+    if (!recording) return undefined;
+    setRecordSecs(0);
+    const t = setInterval(() => setRecordSecs((v) => v + 1), 1000);
+    return () => clearInterval(t);
+  }, [recording]);
 
   // Live events for this chat
   useEffect(() => {
     if (!wsEvent) return;
     const ev = wsEvent.event;
     const m = ev.message || ev;
-    if (ev.type === 'message:new' && String(m.chatId) === String(chat.id)) {
+    const forThis = String(ev.chatId ?? m.chatId ?? chat.id) === String(chat.id);
+    if (!forThis) return;
+    if (ev.type === 'message:new') {
       setMessages((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m]));
       if (m.senderId !== me.id) markRead();
-    } else if (ev.type === 'message:edit' && String(m.chatId ?? chat.id) === String(chat.id)) {
-      setMessages((prev) => prev.map((x) => (x.id === m.id ? { ...x, ...m, edited: true } : x)));
+    } else if (ev.type === 'message:edit') {
+      setMessages((prev) => prev.map((x) => (x.id === m.id ? { ...x, ...m } : x)));
     } else if (ev.type === 'message:delete') {
       const id = ev.messageId || m.id;
-      setMessages((prev) => prev.map((x) => (x.id === id ? { ...x, deleted: true, body: '', mediaUrl: null } : x)));
+      setMessages((prev) => prev.map((x) => (x.id === id ? { ...x, deleted: true, body: null, mediaUrl: null } : x)));
     } else if (ev.type === 'message:react') {
       const id = ev.messageId || m.id;
-      setMessages((prev) => prev.map((x) => {
-        if (x.id !== id) return x;
-        if (Array.isArray(ev.reactions) || Array.isArray(m.reactions)) return { ...x, reactions: ev.reactions || m.reactions };
-        const rest = (x.reactions || []).filter((r) => r.userId !== ev.userId);
-        return { ...x, reactions: ev.emoji ? [...rest, { emoji: ev.emoji, userId: ev.userId }] : rest };
-      }));
-    } else if (ev.type === 'ticks' && String(ev.chatId) === String(chat.id)) {
-      setMessages((prev) => prev.map((x) => (x.senderId === me.id ? { ...x, status: ev.status || 'read' } : x)));
+      setMessages((prev) => prev.map((x) => (x.id === id
+        ? { ...x, reactions: ev.reactions || m.reactions || x.reactions } : x)));
+    } else if (ev.type === 'message:read' && ev.userId !== me.id) {
+      setReadAt(ev.readAt || new Date().toISOString());
+    } else if (ev.type === 'message:delivered') {
+      if (ev.messageId) setDeliveredIds((prev) => ({ ...prev, [ev.messageId]: true }));
+    } else if (ev.type === 'ticks') {
+      if (ev.status === 'read') setReadAt(new Date().toISOString());
     }
   }, [wsEvent, chat.id, me.id, markRead]);
+
+  const tickStatus = useCallback((msg) => {
+    if (msg.status) return msg.status;
+    if (readAt && new Date(msg.createdAt) <= new Date(readAt)) return 'read';
+    if (msg.readBy?.length) return 'read';
+    return 'delivered';
+  }, [readAt]);
 
   async function send(payload) {
     const data = await api.post(`/api/chats/${chat.id}/messages`, payload);
     const m = data.message || data;
     if (m?.id) setMessages((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m]));
-    onChatUpdated?.();
+    ctx.refreshChats();
+    return m;
   }
 
   async function onSendText() {
@@ -583,28 +2182,45 @@ function ConversationScreen({ api, me, chat, wsEvent, typingUsers, presence, sen
       if (editing) {
         const data = await api.patch(`/api/messages/${editing.id}`, { body });
         const m = data.message || data;
-        setMessages((prev) => prev.map((x) => (x.id === editing.id ? { ...x, body, edited: true, ...(m?.id ? m : {}) } : x)));
+        setMessages((prev) => prev.map((x) => (x.id === editing.id
+          ? { ...x, body, editedAt: new Date().toISOString(), ...(m?.id ? m : {}) } : x)));
         setEditing(null);
       } else {
         await send({ type: 'text', body, replyToId: replyTo?.id || undefined });
         setReplyTo(null);
       }
       setText('');
+      setEmojiOpen(false);
     } catch (e) { Alert.alert('BeraChat', e.message); } finally { setSending(false); }
   }
 
-  async function onPickImage() {
+  async function sendMedia(asset) {
+    setSending(true);
     try {
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!perm.granted) return Alert.alert('BeraChat', 'Photo permission is needed to send images.');
-      const res = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.8 });
-      if (res.canceled || !res.assets?.length) return;
-      const asset = res.assets[0];
-      setSending(true);
-      const url = await api.upload(asset.uri, asset.mimeType || 'image/jpeg');
-      await send({ type: 'image', body: text.trim() || undefined, mediaUrl: url, replyToId: replyTo?.id || undefined });
+      const isVideo = asset.type === 'video';
+      const url = await api.upload(asset.uri, asset.mimeType || (isVideo ? 'video/mp4' : 'image/jpeg'));
+      await send({
+        type: isVideo ? 'video' : 'image',
+        body: text.trim() || undefined, mediaUrl: url,
+        replyToId: replyTo?.id || undefined,
+      });
       setText(''); setReplyTo(null);
     } catch (e) { Alert.alert('BeraChat', e.message); } finally { setSending(false); }
+  }
+
+  async function onPickMedia(fromCamera) {
+    setAttachOpen(false);
+    try {
+      const perm = fromCamera
+        ? await ImagePicker.requestCameraPermissionsAsync()
+        : await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) return Alert.alert('BeraChat', 'Permission is needed to send photos and videos.');
+      const res = fromCamera
+        ? await ImagePicker.launchCameraAsync({ mediaTypes: ['images', 'videos'], quality: 0.8 })
+        : await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images', 'videos'], quality: 0.8 });
+      if (res.canceled || !res.assets?.length) return;
+      await sendMedia(res.assets[0]);
+    } catch (e) { Alert.alert('BeraChat', e.message); }
   }
 
   async function onMic() {
@@ -634,9 +2250,10 @@ function ConversationScreen({ api, me, chat, wsEvent, typingUsers, presence, sen
 
   async function join() {
     try {
-      await api.post(`/api/chats/${chat.id}/join`);
+      const data = await api.post(`/api/chats/${chat.id}/join`);
+      if (data.chat) setChat(data.chat);
       setJoined(true);
-      onChatUpdated?.();
+      ctx.refreshChats();
     } catch (e) { Alert.alert('BeraChat', e.message); }
   }
 
@@ -644,169 +2261,512 @@ function ConversationScreen({ api, me, chat, wsEvent, typingUsers, presence, sen
     setActionMsg(null);
     try {
       if (kind === 'reply') setReplyTo(msg);
-      else if (kind === 'copy') await Share.share({ message: msg.body || '' });
+      else if (kind === 'copy') await Clipboard.setStringAsync(msg.body || '');
+      else if (kind === 'forward') setForwardMsg(msg);
       else if (kind === 'edit') { setEditing(msg); setText(msg.body || ''); }
       else if (kind === 'react') {
-        await api.post(`/api/messages/${msg.id}/react`, { emoji });
-        setMessages((prev) => prev.map((x) => x.id === msg.id
-          ? { ...x, reactions: [...(x.reactions || []).filter((r) => r.userId !== me.id), { emoji, userId: me.id }] } : x));
+        const mineNow = (msg.reactions || []).find((r) => r.userId === me.id)?.emoji;
+        const next = mineNow === emoji ? '' : emoji;
+        const data = await api.post(`/api/messages/${msg.id}/react`, { emoji: next });
+        setMessages((prev) => prev.map((x) => (x.id === msg.id
+          ? { ...x, reactions: data.reactions || [...(x.reactions || []).filter((r) => r.userId !== me.id), ...(next ? [{ emoji: next, userId: me.id }] : [])] }
+          : x)));
+      } else if (kind === 'star') {
+        const next = !msg.starred;
+        setMessages((prev) => prev.map((x) => (x.id === msg.id ? { ...x, starred: next } : x)));
+        try { await api.post(`/api/messages/${msg.id}/star`, { starred: next }); }
+        catch { ctx.setLocalStarred(msg, next); }
+      } else if (kind === 'pin') {
+        const next = !msg.pinned;
+        setMessages((prev) => prev.map((x) => (x.id === msg.id ? { ...x, pinned: next } : x)));
+        try { await api.post(`/api/messages/${msg.id}/pin`, { pinned: next }); } catch { /* kept locally */ }
       } else if (kind === 'delete') {
         await api.del(`/api/messages/${msg.id}`);
-        setMessages((prev) => prev.map((x) => (x.id === msg.id ? { ...x, deleted: true, body: '', mediaUrl: null } : x)));
+        setMessages((prev) => prev.map((x) => (x.id === msg.id ? { ...x, deleted: true, body: null, mediaUrl: null } : x)));
+        ctx.refreshChats();
       }
     } catch (e) { Alert.alert('BeraChat', e.message); }
   }
 
+  async function forwardTo(target) {
+    const msg = forwardMsg;
+    setForwardMsg(null);
+    if (!msg) return;
+    try {
+      await api.post(`/api/chats/${target.id}/messages`, {
+        type: msg.type || 'text', body: msg.body || undefined,
+        mediaUrl: msg.mediaUrl || undefined, forwarded: true,
+      });
+      ctx.refreshChats();
+      Alert.alert('BeraChat', `Forwarded to ${chatTitle(target, me)}.`);
+    } catch (e) { Alert.alert('BeraChat', e.message); }
+  }
+
+  // Build list items with date chips + grouping.
+  const items = useMemo(() => {
+    const out = [];
+    let lastDay = null;
+    messages.forEach((msg, i) => {
+      const day = new Date(msg.createdAt).toDateString();
+      if (day !== lastDay) {
+        out.push({ kind: 'date', id: `date-${day}`, label: fmtDayLabel(msg.createdAt) });
+        lastDay = day;
+      }
+      const prev = messages[i - 1];
+      const groupedPrev = !!prev && prev.senderId === msg.senderId
+        && new Date(prev.createdAt).toDateString() === day
+        && new Date(msg.createdAt) - new Date(prev.createdAt) < 5 * 60 * 1000;
+      out.push({ kind: 'msg', id: String(msg.id), msg, groupedPrev });
+    });
+    return out;
+  }, [messages]);
+
+  const byId = useMemo(() => {
+    const map = {};
+    messages.forEach((m) => { map[m.id] = m; });
+    return map;
+  }, [messages]);
+
+  const pinnedMsg = messages.filter((m) => m.pinned && !m.deleted).slice(-1)[0];
+  const searchMatches = useMemo(() => {
+    const q = searchQ.trim().toLowerCase();
+    if (!q) return [];
+    return items.map((it, i) => (it.kind === 'msg' && (it.msg.body || '').toLowerCase().includes(q) ? i : -1)).filter((i) => i >= 0);
+  }, [searchQ, items]);
+
+  function jumpToMatch(delta) {
+    if (!searchMatches.length) return;
+    const next = (searchIdx + delta + searchMatches.length) % searchMatches.length;
+    setSearchIdx(next);
+    listRef.current?.scrollToIndex({ index: searchMatches[next], animated: true, viewPosition: 0.4 });
+  }
+
+  const callSoon = (kind) => Alert.alert('BeraChat', `${kind} calls are coming soon — not in this version yet.`);
+
   return (
     <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-      <Header title={chatTitle(chat, me)} subtitle={subtitle} onBack={onBack}
-        right={<Avatar name={chatTitle(chat, me)} size={38} uri={chat.avatarUrl || chat.otherUser?.avatarUrl} />} />
-      {loading ? (
-        <ActivityIndicator color={C.accent} style={{ marginTop: 40 }} />
-      ) : (
-        <FlatList
-          ref={listRef}
-          data={messages}
-          keyExtractor={(m) => String(m.id)}
-          contentContainerStyle={{ padding: 10, paddingBottom: 16 }}
-          onContentSizeChange={() => listRef.current?.scrollToEnd({ animated: false })}
-          renderItem={({ item }) => (
-            <Bubble msg={item} me={me} api={api} showSender={chat.type === 'group' || isChannel} onLongPress={setActionMsg} />
-          )}
-          ListEmptyComponent={<Text style={[s.hint, { textAlign: 'center', marginTop: 30 }]}>No messages yet. Say hello 👋</Text>}
-        />
+      <ScreenHeader
+        title={chatTitle(chat, me)} subtitle={subtitle} onBack={pop}
+        avatar={<Avatar name={chatTitle(chat, me)} size={40} uri={api.abs(chatAvatar(chat, me))}
+          icon={chat.type === 'saved' ? 'bookmark' : isChannel ? 'megaphone' : isGroup ? 'people' : undefined} />}
+        onTitlePress={() => push({ name: 'info', chat })}
+        right={(
+          <View style={{ flexDirection: 'row' }}>
+            {!isChannel && chat.type !== 'saved' && <IconBtn name="videocam-outline" onPress={() => callSoon('Video')} />}
+            {!isChannel && chat.type !== 'saved' && <IconBtn name="call-outline" onPress={() => callSoon('Voice')} />}
+            <IconBtn name="ellipsis-vertical" onPress={() => setMenuOpen(true)} />
+          </View>
+        )}
+      />
+      {searchOpen && (
+        <View style={{ flexDirection: 'row', alignItems: 'center', backgroundColor: C.surface, paddingHorizontal: 8, paddingBottom: 8 }}>
+          <View style={{ flex: 1, paddingHorizontal: 4 }}>
+            <SearchPill value={searchQ} onChangeText={(v) => { setSearchQ(v); setSearchIdx(0); }} placeholder="Search…" autoFocus />
+          </View>
+          <Text style={{ color: C.muted, fontSize: 13, marginHorizontal: 4 }}>
+            {searchMatches.length ? `${searchIdx + 1}/${searchMatches.length}` : '0/0'}
+          </Text>
+          <IconBtn name="chevron-up" size={22} onPress={() => jumpToMatch(-1)} />
+          <IconBtn name="chevron-down" size={22} onPress={() => jumpToMatch(1)} />
+          <IconBtn name="close" size={22} onPress={() => { setSearchOpen(false); setSearchQ(''); }} />
+        </View>
       )}
+      {!!pinnedMsg && (
+        <Pressable style={s.pinnedBanner}
+          onPress={() => {
+            const i = items.findIndex((it) => it.kind === 'msg' && it.msg.id === pinnedMsg.id);
+            if (i >= 0) listRef.current?.scrollToIndex({ index: i, animated: true, viewPosition: 0.4 });
+          }}>
+          <MaterialCommunityIcons name="pin" size={16} color={C.accent} style={{ transform: [{ rotate: '45deg' }] }} />
+          <View style={{ flex: 1 }}>
+            <Text style={{ color: C.accent, fontSize: 12.5, fontWeight: '600' }}>Pinned message</Text>
+            <Text style={{ color: C.text, fontSize: 13.5 }} numberOfLines={1}>{msgPreview(pinnedMsg, me)}</Text>
+          </View>
+        </Pressable>
+      )}
+
+      <Wallpaper>
+        {loading ? (
+          <ActivityIndicator color={C.accent} style={{ marginTop: 40 }} />
+        ) : (
+          <FlatList
+            ref={listRef}
+            data={items}
+            keyExtractor={(it) => it.id}
+            contentContainerStyle={{ paddingHorizontal: 10, paddingBottom: 14, paddingTop: 4 }}
+            onContentSizeChange={() => { if (!searchOpen) listRef.current?.scrollToEnd({ animated: false }); }}
+            onScrollToIndexFailed={(info) => {
+              listRef.current?.scrollToOffset({ offset: info.averageItemLength * info.index, animated: true });
+            }}
+            renderItem={({ item }) => (item.kind === 'date' ? (
+              <View style={s.dateChipWrap}><Text style={s.dateChip}>{item.label}</Text></View>
+            ) : (
+              <Bubble
+                msg={item.msg} chat={chat} ctx={ctx} groupedPrev={item.groupedPrev}
+                replyMsg={item.msg.replyTo || (item.msg.replyToId ? byId[item.msg.replyToId] : null)}
+                onLongPress={setActionMsg}
+                onReply={() => setReplyTo(item.msg)}
+                tickStatus={tickStatus(item.msg)}
+              />
+            ))}
+            ListEmptyComponent={(
+              <View style={s.dateChipWrap}>
+                <Text style={s.dateChip}>No messages yet. Say hello 👋</Text>
+              </View>
+            )}
+          />
+        )}
+      </Wallpaper>
 
       {(replyTo || editing) && (
         <View style={s.replyBar}>
           <View style={{ flex: 1 }}>
-            <Text style={s.quoteName}>{editing ? 'Editing message' : `Replying to ${replyTo.sender?.name || 'message'}`}</Text>
-            <Text style={s.quoteBody} numberOfLines={1}>{(editing || replyTo).body || '📷 Media'}</Text>
+            <Text style={s.quoteName}>
+              {editing ? 'Editing message' : replyTo.senderId === me.id ? 'You' : senderOf(replyTo, chat)?.name || 'Message'}
+            </Text>
+            <Text style={s.quoteBody} numberOfLines={1}>{msgPreview(editing || replyTo, me)}</Text>
           </View>
-          <Pressable onPress={() => { setReplyTo(null); setEditing(null); setText(''); }} hitSlop={8}>
-            <Ionicons name="close" size={22} color={C.muted} />
-          </Pressable>
+          <IconBtn name="close" size={22} color={C.muted}
+            onPress={() => { setReplyTo(null); setEditing(null); setText(''); }} />
         </View>
       )}
 
       {!joined ? (
         <Pressable style={[s.primaryBtn, { margin: 14 }]} onPress={join}>
-          <Text style={s.primaryBtnText}>Join {isChannel ? 'channel' : 'chat'}</Text>
+          <Text style={s.primaryBtnText}>{isChannel ? 'Follow channel' : 'Join group'}</Text>
         </Pressable>
       ) : !canPost ? (
-        <View style={s.channelNote}><Text style={s.hint}>Only the channel admin can post here.</Text></View>
+        <View style={s.channelNote}><Text style={s.hint}>Only admins can send messages</Text></View>
       ) : (
-        <View style={s.composer}>
-          <View style={s.composerBox}>
-            <TextInput
-              style={s.composerInput}
-              placeholder={recording ? 'Recording… tap mic to send' : 'Message'}
-              placeholderTextColor={C.muted}
-              value={text}
-              onChangeText={(t) => { setText(t); if (t) sendTyping(chat.id); }}
-              multiline
-              editable={!recording}
-            />
-            <Pressable onPress={onPickImage} hitSlop={8} style={{ padding: 6 }}>
-              <Ionicons name="attach" size={24} color={C.muted} style={{ transform: [{ rotate: '-45deg' }] }} />
-            </Pressable>
-          </View>
-          {text.trim() ? (
-            <Pressable style={s.sendBtn} onPress={onSendText} disabled={sending}>
-              {sending ? <ActivityIndicator color="#0B141A" size="small" /> : <Ionicons name="send" size={20} color="#0B141A" />}
-            </Pressable>
-          ) : (
-            <Pressable style={[s.sendBtn, recording && { backgroundColor: C.danger }]} onPress={onMic} disabled={sending}>
-              {sending ? <ActivityIndicator color="#0B141A" size="small" />
-                : <MaterialCommunityIcons name={recording ? 'stop' : 'microphone'} size={22} color="#0B141A" />}
-            </Pressable>
+        <>
+          {emojiOpen && (
+            <ScrollView style={{ maxHeight: 264, backgroundColor: C.surface }}
+              contentContainerStyle={{ flexDirection: 'row', flexWrap: 'wrap', padding: 8 }}>
+              {EMOJIS.map((e) => (
+                <Pressable key={e} onPress={() => setText((t) => t + e)}
+                  style={{ width: '12.5%', alignItems: 'center', paddingVertical: 7 }}>
+                  <Text style={{ fontSize: 26 }}>{e}</Text>
+                </Pressable>
+              ))}
+            </ScrollView>
           )}
-        </View>
+          <View style={s.composer}>
+            <View style={s.composerBox}>
+              <Pressable onPress={() => setEmojiOpen(!emojiOpen)} hitSlop={6} style={{ padding: 4 }}>
+                <Ionicons name={emojiOpen ? 'keypad-outline' : 'happy-outline'} size={26} color={C.muted} />
+              </Pressable>
+              <TextInput
+                style={s.composerInput}
+                placeholder={recording ? `● Recording ${Math.floor(recordSecs / 60)}:${String(recordSecs % 60).padStart(2, '0')}` : 'Message'}
+                placeholderTextColor={recording ? C.danger : C.muted}
+                value={text}
+                onChangeText={(t) => { setText(t); if (t) sendTyping(chat.id); }}
+                multiline editable={!recording}
+              />
+              {!text.trim() && !recording && (
+                <>
+                  <Pressable onPress={() => setAttachOpen(true)} hitSlop={6} style={{ padding: 4 }}>
+                    <Ionicons name="attach" size={24} color={C.muted} style={{ transform: [{ rotate: '-45deg' }] }} />
+                  </Pressable>
+                  <Pressable onPress={() => onPickMedia(true)} hitSlop={6} style={{ padding: 4 }}>
+                    <Ionicons name="camera-outline" size={24} color={C.muted} />
+                  </Pressable>
+                </>
+              )}
+            </View>
+            {text.trim() ? (
+              <Pressable style={s.sendBtn} onPress={onSendText} disabled={sending}>
+                {sending ? <ActivityIndicator color="#0B141A" size="small" /> : <Ionicons name="send" size={20} color="#0B141A" />}
+              </Pressable>
+            ) : (
+              <Pressable style={[s.sendBtn, recording && { backgroundColor: C.danger }]} onPress={onMic} disabled={sending}>
+                {sending ? <ActivityIndicator color="#0B141A" size="small" />
+                  : <MaterialCommunityIcons name={recording ? 'stop' : 'microphone'} size={22} color="#0B141A" />}
+              </Pressable>
+            )}
+          </View>
+        </>
       )}
 
+      {/* attach sheet */}
+      <Modal visible={attachOpen} transparent animationType="fade" onRequestClose={() => setAttachOpen(false)}>
+        <Pressable style={{ flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.45)' }} onPress={() => setAttachOpen(false)}>
+          <Pressable style={{
+            backgroundColor: C.raised, margin: 12, marginBottom: 84, borderRadius: 18,
+            flexDirection: 'row', paddingVertical: 20, paddingHorizontal: 8,
+          }}>
+            {[
+              ['images', 'Gallery', '#E91E63', () => onPickMedia(false)],
+              ['camera', 'Camera', '#F44336', () => onPickMedia(true)],
+              ['document', 'Document', '#7C4DFF', () => { setAttachOpen(false); Alert.alert('BeraChat', 'Sending documents is not in this version yet.'); }],
+              ['location', 'Location', '#2E7D32', () => { setAttachOpen(false); Alert.alert('BeraChat', 'Sharing location is not in this version yet.'); }],
+            ].map(([icon, label, color, onPress]) => (
+              <Pressable key={label} onPress={onPress} style={{ flex: 1, alignItems: 'center', gap: 8 }}>
+                <View style={{ width: 56, height: 56, borderRadius: 28, backgroundColor: color, alignItems: 'center', justifyContent: 'center' }}>
+                  <Ionicons name={icon} size={26} color="#fff" />
+                </View>
+                <Text style={{ color: C.muted, fontSize: 13 }}>{label}</Text>
+              </Pressable>
+            ))}
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      {/* header menu */}
+      <MenuModal visible={menuOpen} onClose={() => setMenuOpen(false)} items={[
+        { label: isChannel ? 'Channel info' : isGroup ? 'Group info' : 'View contact', onPress: () => push({ name: 'info', chat }) },
+        { label: 'Search', onPress: () => setSearchOpen(true) },
+        { label: chat.muted ? 'Unmute notifications' : 'Mute notifications', onPress: () => ctx.toggleMuteChat(chat) },
+        {
+          label: 'Clear chat',
+          onPress: () => Alert.alert('BeraChat', 'Clear messages on this phone? They stay on the server and other phones.', [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Clear', style: 'destructive', onPress: () => setMessages([]) },
+          ]),
+        },
+        ...(chat.type === 'dm' && peer ? [{
+          label: `Block ${peer.name || peer.username}`,
+          danger: true,
+          onPress: () => ctx.blockUser(peer, pop),
+        }] : []),
+      ]} />
+
+      {/* long-press message menu */}
       <Modal visible={!!actionMsg} transparent animationType="fade" onRequestClose={() => setActionMsg(null)}>
         <Pressable style={s.modalBg} onPress={() => setActionMsg(null)}>
-          <View style={s.actionSheet}>
+          <View style={{ width: '100%' }}>
             <View style={s.reactRow}>
               {REACTIONS.map((e) => (
-                <Pressable key={e} onPress={() => act('react', actionMsg, e)} hitSlop={6}>
-                  <Text style={{ fontSize: 28 }}>{e}</Text>
+                <Pressable key={e} onPress={() => act('react', actionMsg, e)} hitSlop={4}
+                  style={{
+                    width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center',
+                    backgroundColor: (actionMsg?.reactions || []).some((r) => r.userId === me.id && r.emoji === e)
+                      ? C.chipActive : 'transparent',
+                  }}>
+                  <Text style={{ fontSize: 26 }}>{e}</Text>
                 </Pressable>
               ))}
             </View>
-            {[
-              ['reply', 'arrow-undo-outline', 'Reply'],
-              ...(actionMsg?.body ? [['copy', 'copy-outline', 'Copy']] : []),
-              ...(actionMsg && (actionMsg.senderId === me.id) && actionMsg.type === 'text' && !actionMsg.deleted
-                ? [['edit', 'pencil-outline', 'Edit']] : []),
-              ...(actionMsg && (actionMsg.senderId === me.id) && !actionMsg.deleted
-                ? [['delete', 'trash-outline', 'Delete']] : []),
-            ].map(([kind, icon, label]) => (
-              <Pressable key={kind} style={s.actionRow} onPress={() => act(kind, actionMsg)}>
-                <Ionicons name={icon} size={22} color={kind === 'delete' ? C.danger : C.text} />
-                <Text style={[s.actionText, kind === 'delete' && { color: C.danger }]}>{label}</Text>
-              </Pressable>
-            ))}
+            <View style={s.actionSheet}>
+              {actionMsg && [
+                ['reply', 'arrow-undo-outline', 'Reply'],
+                ...(actionMsg.body ? [['copy', 'copy-outline', 'Copy']] : []),
+                ...(!actionMsg.deleted ? [['forward', 'arrow-redo-outline', 'Forward']] : []),
+                ['pin', actionMsg.pinned ? 'pin' : 'pin-outline', actionMsg.pinned ? 'Unpin' : 'Pin'],
+                ['star', actionMsg.starred ? 'star' : 'star-outline', actionMsg.starred ? 'Unstar' : 'Star'],
+                ...(actionMsg.senderId === me.id && actionMsg.type === 'text' && !actionMsg.deleted
+                  ? [['edit', 'pencil-outline', 'Edit']] : []),
+                ...(actionMsg.senderId === me.id && !actionMsg.deleted
+                  ? [['delete', 'trash-outline', 'Delete']] : []),
+              ].map(([kind, icon, label]) => (
+                <Pressable key={kind} style={s.actionRow} onPress={() => act(kind, actionMsg)}>
+                  <Ionicons name={icon} size={22} color={kind === 'delete' ? C.danger : C.muted} />
+                  <Text style={[s.actionText, kind === 'delete' && { color: C.danger }]}>{label}</Text>
+                </Pressable>
+              ))}
+            </View>
           </View>
         </Pressable>
+      </Modal>
+
+      {/* forward picker */}
+      <Modal visible={!!forwardMsg} transparent animationType="slide" onRequestClose={() => setForwardMsg(null)}>
+        <View style={{ flex: 1, backgroundColor: C.bg, paddingTop: TOP_INSET }}>
+          <ScreenHeader title="Forward to…" onBack={() => setForwardMsg(null)} />
+          <FlatList
+            data={ctx.chats.filter((c) => String(c.id) !== String(chat.id) && c.type !== 'channel')}
+            keyExtractor={(c) => String(c.id)}
+            renderItem={({ item }) => (
+              <ChatRow chat={item} ctx={ctx} onPress={() => forwardTo(item)} />
+            )}
+            ListEmptyComponent={<EmptyState icon="arrow-redo-outline" title="No other chats" hint="Start another chat first, then forward to it." />}
+          />
+        </View>
       </Modal>
     </KeyboardAvoidingView>
   );
 }
 
-// ---------- Profile / settings ----------
-function ProfileScreen({ api, me, setMe, server, setServer, onBack, onLogout }) {
-  const [name, setName] = useState(me?.name || '');
-  const [about, setAbout] = useState(me?.about || '');
-  const [busy, setBusy] = useState(false);
-  async function save() {
-    setBusy(true);
+/* ---------------- Chat / group / channel / contact info ---------------- */
+function InfoScreen({ ctx, pop, chat }) {
+  const { api, me, push, openChat } = ctx;
+  const [full, setFull] = useState(chat);
+  const [adding, setAdding] = useState(false);
+  const [picked, setPicked] = useState({});
+  const peer = chatPeer(full, me);
+  const members = full.members || [];
+  const myMember = members.find((m) => uid(memberUser(m)) === me.id);
+  const isAdmin = ['owner', 'admin'].includes(myMember?.role) || full.ownerId === me.id;
+  const title = chatTitle(full, me);
+  const isDm = full.type === 'dm';
+
+  // Refresh member list from the chats endpoint (no dedicated info endpoint).
+  useEffect(() => {
+    (async () => {
+      try {
+        const data = await api.get('/api/chats');
+        const fresh = asArray(data, ['chats']).find((c) => String(c.id) === String(chat.id));
+        if (fresh) setFull(fresh);
+      } catch { /* keep what we have */ }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chat.id]);
+
+  async function addMembers() {
+    const ids = Object.keys(picked);
+    if (!ids.length) return;
     try {
-      const data = await api.patch('/api/me', { name: name.trim(), about: about.trim() });
-      setMe(data.user || { ...me, name: name.trim(), about: about.trim() });
-      Alert.alert('BeraChat', 'Profile saved.');
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+      for (const id of ids) {
+        await api.post(`/api/chats/${chat.id}/members`, { userId: id });
+      }
+      setPicked({});
+      setAdding(false);
+      ctx.refreshChats();
+      Alert.alert('BeraChat', 'Members added.');
+    } catch (e) { Alert.alert('BeraChat', e.message); }
   }
+
+  function leave() {
+    const label = full.type === 'channel' ? 'channel' : 'group';
+    Alert.alert('BeraChat', `Leave “${title}”?`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: `Leave ${label}`, style: 'destructive',
+        onPress: async () => {
+          try {
+            await api.post(`/api/chats/${chat.id}/leave`);
+            await ctx.refreshChats();
+            ctx.popToRoot();
+          } catch (e) { Alert.alert('BeraChat', e.message); }
+        },
+      },
+    ]);
+  }
+
+  if (adding) {
+    return (
+      <View style={{ flex: 1 }}>
+        <ScreenHeader title="Add members" onBack={() => setAdding(false)} />
+        <MemberPicker ctx={ctx} picked={picked} setPicked={setPicked} />
+        {Object.keys(picked).length > 0 && <Fab icon="checkmark" onPress={addMembers} />}
+      </View>
+    );
+  }
+
   return (
-    <ScrollView style={{ flex: 1 }}>
-      <Header title="Profile" onBack={onBack} />
-      <View style={{ alignItems: 'center', paddingVertical: 24 }}>
-        <Avatar name={me?.name || me?.username} size={96} uri={me?.avatarUrl} />
-        <Text style={[s.rowTitle, { marginTop: 12, fontSize: 20 }]}>{me?.name || me?.username}</Text>
-        <Text style={s.hint}>@{me?.username}{me?.phone ? ` · ${me.phone}` : ''}</Text>
+    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 40 }}>
+      <ScreenHeader title={isDm ? 'Contact info' : full.type === 'channel' ? 'Channel info' : 'Group info'} onBack={pop} />
+      <View style={{ alignItems: 'center', paddingVertical: 20, paddingHorizontal: 24 }}>
+        <Avatar name={title} size={128} uri={api.abs(chatAvatar(full, me))}
+          icon={full.type === 'saved' ? 'bookmark' : full.type === 'channel' ? 'megaphone' : full.type === 'group' ? 'people' : undefined} />
+        <Text style={{ color: C.text, fontSize: 24, fontWeight: '600', marginTop: 14, textAlign: 'center' }}>{title}</Text>
+        <Text style={[s.rowPreview, { fontSize: 15, textAlign: 'center' }]}>
+          {isDm
+            ? `@${peer?.username || ''}${peer?.phone ? ` · ${peer.phone}` : ''}`
+            : full.type === 'channel'
+              ? `${full.memberCount ?? members.length} followers`
+              : `Group · ${members.length} members`}
+        </Text>
+        {!!(full.description || peer?.about) && (
+          <Text style={{ color: C.text, fontSize: 15, textAlign: 'center', marginTop: 12 }}>
+            {full.description || peer?.about}
+          </Text>
+        )}
       </View>
-      <View style={{ paddingHorizontal: 16 }}>
-        <Text style={s.label}>Name</Text>
-        <TextInput style={s.field} value={name} onChangeText={setName} placeholder="Your name" placeholderTextColor={C.muted} />
-        <Text style={s.label}>About</Text>
-        <TextInput style={s.field} value={about} onChangeText={setAbout} placeholder="Hey there! I am using BeraChat." placeholderTextColor={C.muted} />
-        <Pressable style={s.primaryBtn} onPress={save} disabled={busy}>
-          {busy ? <ActivityIndicator color="#0B141A" /> : <Text style={s.primaryBtnText}>Save profile</Text>}
-        </Pressable>
-        <Text style={[s.label, { marginTop: 22 }]}>Server URL</Text>
-        <Text style={s.hint}>Where this app connects. Saved on this phone; log out and back in after changing it.</Text>
-        <TextInput style={s.field} value={server} onChangeText={setServer} autoCapitalize="none" autoCorrect={false} placeholder={DEFAULT_SERVER} placeholderTextColor={C.muted} />
-        <Pressable style={[s.primaryBtn, { backgroundColor: C.inc, marginTop: 26 }]} onPress={onLogout}>
-          <Text style={[s.primaryBtnText, { color: C.danger }]}>Log out</Text>
-        </Pressable>
-        <Text style={[s.hint, { textAlign: 'center', marginVertical: 20 }]}>BeraChat v1.0.1</Text>
+
+      <View style={{ flexDirection: 'row', justifyContent: 'space-evenly', paddingVertical: 8 }}>
+        {[
+          ['chatbubble-outline', 'Message', () => openChat(full)],
+          ['call-outline', 'Audio', () => Alert.alert('BeraChat', 'Voice calls are coming soon — not in this version yet.')],
+          ['videocam-outline', 'Video', () => Alert.alert('BeraChat', 'Video calls are coming soon — not in this version yet.')],
+        ].map(([icon, label, onPress]) => (
+          <Pressable key={label} onPress={onPress} style={{ alignItems: 'center', gap: 6, minWidth: 76 }}>
+            <View style={{ width: 52, height: 52, borderRadius: 26, borderWidth: 1, borderColor: C.divider, alignItems: 'center', justifyContent: 'center' }}>
+              <Ionicons name={icon} size={24} color={C.accent} />
+            </View>
+            <Text style={{ color: C.text, fontSize: 13.5 }}>{label}</Text>
+          </Pressable>
+        ))}
       </View>
+
+      <View style={{ height: 8, backgroundColor: C.surface, marginVertical: 8 }} />
+      <SettingsRow icon={full.muted ? 'volume-mute' : 'notifications-outline'} title="Notifications"
+        subtitle={full.muted ? 'Muted' : 'On'}
+        right={<Switch value={!full.muted} onValueChange={() => { setFull((f) => ({ ...f, muted: !f.muted })); ctx.toggleMuteChat(full); }}
+          trackColor={{ true: C.accentDim, false: C.raised }} thumbColor={!full.muted ? C.accent : C.muted} />} />
+      <SettingsRow icon="star-outline" title="Starred messages"
+        onPress={() => push({ name: 'starred' })} />
+
+      {!isDm && (
+        <>
+          <View style={{ height: 8, backgroundColor: C.surface, marginVertical: 8 }} />
+          <SectionLabel>{members.length} {full.type === 'channel' ? 'followers' : 'members'}</SectionLabel>
+          {isAdmin && full.type === 'group' && (
+            <Pressable style={s.row} onPress={() => setAdding(true)}>
+              <View style={[s.roundBtn, { backgroundColor: C.accent }]}>
+                <Ionicons name="person-add" size={22} color="#0B141A" />
+              </View>
+              <View style={[s.rowBody, s.rowDivider]}><Text style={s.rowTitle}>Add members</Text></View>
+            </Pressable>
+          )}
+          {members.map((m) => {
+            const u = memberUser(m);
+            const role = m.role || u.role;
+            return (
+              <View key={String(uid(u))} style={s.row}>
+                <Avatar name={u.name || u.username} size={49} uri={api.abs(userAvatar(u))} />
+                <View style={[s.rowBody, s.rowDivider]}>
+                  <View style={s.rowTop}>
+                    <Text style={s.rowTitle} numberOfLines={1}>
+                      {uid(u) === me.id ? 'You' : u.name || u.username}
+                    </Text>
+                    {['owner', 'admin'].includes(role) && (
+                      <View style={{ borderWidth: 1, borderColor: C.accent, borderRadius: 4, paddingHorizontal: 5, paddingVertical: 1 }}>
+                        <Text style={{ color: C.accent, fontSize: 11 }}>{role === 'owner' ? 'Owner' : 'Admin'}</Text>
+                      </View>
+                    )}
+                  </View>
+                  <Text style={s.rowPreview} numberOfLines={1}>
+                    {u.about || `@${u.username || ''}`}
+                  </Text>
+                </View>
+              </View>
+            );
+          })}
+        </>
+      )}
+
+      <View style={{ height: 8, backgroundColor: C.surface, marginVertical: 8 }} />
+      {isDm && peer && (
+        <SettingsRow icon="ban-outline" title={`Block ${peer.name || peer.username}`} danger
+          onPress={() => ctx.blockUser(peer, ctx.popToRoot)} />
+      )}
+      {!isDm && full.type !== 'saved' && (
+        <SettingsRow icon="exit-outline" danger
+          title={full.type === 'channel' ? 'Unfollow channel' : 'Exit group'}
+          onPress={leave} />
+      )}
     </ScrollView>
   );
 }
 
-// ---------- App root ----------
+/* ---------------- App root ---------------- */
 export default function App() {
   const [booted, setBooted] = useState(false);
   const [server, setServerState] = useState(DEFAULT_SERVER);
   const [token, setToken] = useState(null);
-  const [me, setMe] = useState(null);
+  const [me, setMeState] = useState(null);
   const [chats, setChats] = useState([]);
   const [refreshing, setRefreshing] = useState(false);
-  const [screen, setScreen] = useState({ name: 'home' });
+  const [tab, setTab] = useState('chats');
+  const [stack, setStack] = useState([]);
   const [wsEvent, setWsEvent] = useState(null);
   const [typingUsers, setTypingUsers] = useState({});
   const [presence, setPresence] = useState({});
+  const [pinnedIds, setPinnedIds] = useState([]);
+  const [viewedStatusIds, setViewedStatusIds] = useState([]);
+  const [statusData, setStatusData] = useState({ mine: [], groups: [] });
+  const [localStarred, setLocalStarredState] = useState([]);
   const wsRef = useRef(null);
   const typingTimers = useRef({});
   const lastTypingSent = useRef(0);
@@ -818,24 +2778,50 @@ export default function App() {
     AsyncStorage.setItem('berachat.server', v).catch(() => {});
   }, []);
 
+  const setMe = useCallback((user) => {
+    setMeState(user);
+    if (user) AsyncStorage.setItem('berachat.me', JSON.stringify(user)).catch(() => {});
+  }, []);
+
   useEffect(() => {
     (async () => {
-      const [savedServer, savedToken, savedMe] = await Promise.all([
+      const [savedServer, savedToken, savedMe, savedPinned, savedViewed, savedStarred] = await Promise.all([
         AsyncStorage.getItem('berachat.server'),
         AsyncStorage.getItem('berachat.token'),
         AsyncStorage.getItem('berachat.me'),
+        AsyncStorage.getItem('berachat.pinnedChats'),
+        AsyncStorage.getItem('berachat.viewedStatus'),
+        AsyncStorage.getItem('berachat.localStarred'),
       ]);
       if (savedServer && !LEGACY_SERVERS.includes(savedServer.trim().replace(/\/+$/, ''))) setServerState(savedServer);
       if (savedToken) setToken(savedToken);
-      if (savedMe) { try { setMe(JSON.parse(savedMe)); } catch {} }
+      if (savedMe) { try { setMeState(JSON.parse(savedMe)); } catch { /* ignore */ } }
+      if (savedPinned) { try { setPinnedIds(JSON.parse(savedPinned)); } catch { /* ignore */ } }
+      if (savedViewed) { try { setViewedStatusIds(JSON.parse(savedViewed)); } catch { /* ignore */ } }
+      if (savedStarred) { try { setLocalStarredState(JSON.parse(savedStarred)); } catch { /* ignore */ } }
       setBooted(true);
     })();
   }, []);
 
   const refreshChats = useCallback(async () => {
     if (!token) return;
-    try { setChats(asArray(await api.get('/api/chats'), ['chats'])); } catch {}
+    setRefreshing(true);
+    try { setChats(asArray(await api.get('/api/chats'), ['chats'])); } catch { /* keep list */ }
+    finally { setRefreshing(false); }
   }, [api, token]);
+
+  const refreshStatus = useCallback(async () => {
+    if (!token || !me) return;
+    try {
+      const data = await api.get('/api/status');
+      setStatusData(normalizeStatus(data, me, viewedStatusIds));
+    } catch { setStatusData({ mine: [], groups: [] }); }
+  }, [api, token, me, viewedStatusIds]);
+
+  const logout = useCallback(() => {
+    setToken(null); setMeState(null); setChats([]); setStack([]); setTab('chats');
+    AsyncStorage.multiRemove(['berachat.token', 'berachat.me']).catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (!token) return;
@@ -843,7 +2829,7 @@ export default function App() {
       try {
         const data = await api.get('/api/me');
         const user = data.user || data;
-        if (user?.id) { setMe(user); AsyncStorage.setItem('berachat.me', JSON.stringify(user)).catch(() => {}); }
+        if (user?.id) setMe(user);
       } catch (e) {
         if (/401|unauthor/i.test(e.message)) logout();
       }
@@ -852,57 +2838,78 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
-  // WebSocket: live messages, typing, presence, ticks — with reconnect.
+  useEffect(() => { refreshStatus(); }, [refreshStatus]);
+
+  // WebSocket: live messages, typing, presence, ticks, status — with reconnect.
   useEffect(() => {
-    if (!token) return;
-    let closed = false, retry;
+    if (!token) return undefined;
+    let closed = false;
+    let retry;
     function connect() {
       const wsUrl = trimSlash(server).replace(/^http/, 'ws') + `/ws?token=${encodeURIComponent(token)}`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
       ws.onmessage = (e) => {
-        let ev; try { ev = JSON.parse(e.data); } catch { return; }
+        let ev;
+        try { ev = JSON.parse(e.data); } catch { return; }
         setWsEvent({ event: ev, at: Date.now() });
         if (ev.type === 'typing' && ev.chatId && ev.userId) {
+          if (ev.typing === false) {
+            setTypingUsers((prev) => ({ ...prev, [ev.chatId]: (prev[ev.chatId] || []).filter((id) => id !== ev.userId) }));
+            return;
+          }
           setTypingUsers((prev) => ({ ...prev, [ev.chatId]: [...new Set([...(prev[ev.chatId] || []), ev.userId])] }));
           clearTimeout(typingTimers.current[`${ev.chatId}:${ev.userId}`]);
           typingTimers.current[`${ev.chatId}:${ev.userId}`] = setTimeout(() => {
             setTypingUsers((prev) => ({ ...prev, [ev.chatId]: (prev[ev.chatId] || []).filter((id) => id !== ev.userId) }));
           }, 3000);
         } else if (ev.type === 'presence' && ev.userId) {
-          setPresence((prev) => ({ ...prev, [ev.userId]: ev.status ?? ev.online }));
+          setPresence((prev) => ({
+            ...prev,
+            [ev.userId]: ev.online || ev.status === 'online'
+              ? 'online'
+              : { lastSeenAt: ev.lastSeenAt || null },
+          }));
         } else if (['message:new', 'message:edit', 'message:delete'].includes(ev.type)) {
           refreshChats();
+        } else if (String(ev.type || '').startsWith('status')) {
+          refreshStatus();
         }
       };
       ws.onclose = () => { if (!closed) retry = setTimeout(connect, 3000); };
-      ws.onerror = () => { try { ws.close(); } catch {} };
+      ws.onerror = () => { try { ws.close(); } catch { /* ignore */ } };
     }
     connect();
-    return () => { closed = true; clearTimeout(retry); try { wsRef.current?.close(); } catch {} };
-  }, [token, server, refreshChats]);
+    return () => { closed = true; clearTimeout(retry); try { wsRef.current?.close(); } catch { /* ignore */ } };
+  }, [token, server, refreshChats, refreshStatus]);
 
   const sendTyping = useCallback((chatId) => {
     const now = Date.now();
     if (now - lastTypingSent.current < 2000) return;
     lastTypingSent.current = now;
-    try { wsRef.current?.send(JSON.stringify({ type: 'typing', chatId })); } catch {}
+    try { wsRef.current?.send(JSON.stringify({ type: 'typing', chatId })); } catch { /* ignore */ }
   }, []);
 
-  function onAuthed(newToken, user) {
-    setToken(newToken);
-    AsyncStorage.setItem('berachat.token', newToken).catch(() => {});
-    if (user) { setMe(user); AsyncStorage.setItem('berachat.me', JSON.stringify(user)).catch(() => {}); }
-    setScreen({ name: 'home' });
-  }
-  function logout() {
-    setToken(null); setMe(null); setChats([]); setScreen({ name: 'home' });
-    AsyncStorage.multiRemove(['berachat.token', 'berachat.me']).catch(() => {});
-  }
+  const push = useCallback((screen) => setStack((prev) => [...prev, screen]), []);
+  const pop = useCallback(() => {
+    setStack((prev) => prev.slice(0, -1));
+    refreshChats();
+  }, [refreshChats]);
+  const replace = useCallback((screen) => setStack((prev) => [...prev.slice(0, -1), screen]), []);
+  const popToRoot = useCallback(() => { setStack([]); refreshChats(); }, [refreshChats]);
+
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (stack.length) { pop(); return true; }
+      return false;
+    });
+    return () => sub.remove();
+  }, [stack.length, pop]);
+
   const openChat = useCallback((chat) => {
     if (!chat?.id) return;
-    setChats((prev) => (prev.some((c) => c.id === chat.id) ? prev : [chat, ...prev]));
-    setScreen({ name: 'chat', chat });
+    setChats((prev) => (prev.some((c) => String(c.id) === String(chat.id)) ? prev : [chat, ...prev]));
+    setStack([{ name: 'chat', chat }]);
     refreshChats();
   }, [refreshChats]);
 
@@ -914,104 +2921,339 @@ export default function App() {
     return out;
   }, [typingUsers, me]);
 
-  if (!booted) {
-    return <View style={[s.root, { alignItems: 'center', justifyContent: 'center' }]}><ActivityIndicator color={C.accent} size="large" /></View>;
+  const togglePinChat = useCallback(async (chat) => {
+    const id = String(chat.id);
+    const next = !(chat.pinned || pinnedIds.includes(id));
+    setPinnedIds((prev) => {
+      const updated = next ? [...new Set([...prev, id])] : prev.filter((x) => x !== id);
+      AsyncStorage.setItem('berachat.pinnedChats', JSON.stringify(updated)).catch(() => {});
+      return updated;
+    });
+    setChats((prev) => prev.map((c) => (String(c.id) === id ? { ...c, pinned: next } : c)));
+    try { await api.post(`/api/chats/${chat.id}/pin`, { pinned: next }); } catch { /* kept on phone */ }
+  }, [api, pinnedIds]);
+
+  const toggleMuteChat = useCallback(async (chat) => {
+    const next = !chat.muted;
+    setChats((prev) => prev.map((c) => (String(c.id) === String(chat.id) ? { ...c, muted: next } : c)));
+    try { await api.post(`/api/chats/${chat.id}/state`, { muted: next }); }
+    catch { refreshChats(); }
+  }, [api, refreshChats]);
+
+  const archiveChat = useCallback(async (chat) => {
+    setChats((prev) => prev.map((c) => (String(c.id) === String(chat.id) ? { ...c, archived: true } : c)));
+    try { await api.post(`/api/chats/${chat.id}/state`, { archived: true }); }
+    catch { refreshChats(); }
+  }, [api, refreshChats]);
+
+  const blockUser = useCallback((user, after) => {
+    Alert.alert('BeraChat', `Block ${user.name || user.username}? They won't be able to message you.`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Block', style: 'destructive',
+        onPress: async () => {
+          try {
+            await api.post(`/api/users/${user.id}/block`, { blocked: true });
+            await refreshChats();
+            after?.();
+          } catch (e) { Alert.alert('BeraChat', e.message); }
+        },
+      },
+    ]);
+  }, [api, refreshChats]);
+
+  const markStatusViewed = useCallback((item) => {
+    setViewedStatusIds((prev) => {
+      if (prev.includes(String(item.id))) return prev;
+      const updated = [...prev, String(item.id)].slice(-300);
+      AsyncStorage.setItem('berachat.viewedStatus', JSON.stringify(updated)).catch(() => {});
+      return updated;
+    });
+    api.post(`/api/status/${item.id}/view`).catch(() => {});
+  }, [api]);
+
+  const setLocalStarred = useCallback((msg, starred) => {
+    setLocalStarredState((prev) => {
+      const updated = starred
+        ? [...prev.filter((m) => m.id !== msg.id), { ...msg, starred: true }]
+        : prev.filter((m) => m.id !== msg.id);
+      AsyncStorage.setItem('berachat.localStarred', JSON.stringify(updated)).catch(() => {});
+      return updated;
+    });
+  }, []);
+
+  const postStatusFromCamera = useCallback(async () => {
+    try {
+      const perm = await ImagePicker.requestCameraPermissionsAsync();
+      if (!perm.granted) {
+        push({ name: 'postStatus' });
+        return;
+      }
+      const res = await ImagePicker.launchCameraAsync({ mediaTypes: ['images', 'videos'], quality: 0.8 });
+      if (res.canceled || !res.assets?.length) return;
+      const a = res.assets[0];
+      push({
+        name: 'postStatus',
+        initial: {
+          uri: a.uri,
+          mime: a.mimeType || (a.type === 'video' ? 'video/mp4' : 'image/jpeg'),
+          type: a.type === 'video' ? 'video' : 'image',
+        },
+      });
+    } catch {
+      push({ name: 'postStatus' });
+    }
+  }, [push]);
+
+  function onAuthed(newToken, user) {
+    setToken(newToken);
+    AsyncStorage.setItem('berachat.token', newToken).catch(() => {});
+    if (user) setMe(user);
+    setStack([]);
+    setTab('chats');
   }
+
+  const statusUnread = statusData.groups.filter((g) => !g.viewed).length;
+
+  const ctx = {
+    api, me, setMe, chats, tab, setTab, push, pop, replace, popToRoot, openChat,
+    refreshChats, refreshing, wsEvent, typingUsers, typingChats, presence,
+    sendTyping, pinnedIds, togglePinChat, toggleMuteChat, archiveChat, blockUser,
+    statusData, refreshStatus, statusUnread, viewedStatusIds, markStatusViewed,
+    localStarred, setLocalStarred, postStatusFromCamera, logout, server, setServer,
+  };
+
+  if (!booted) {
+    return (
+      <View style={[s.root, { alignItems: 'center', justifyContent: 'center' }]}>
+        <ActivityIndicator color={C.accent} size="large" />
+      </View>
+    );
+  }
+
+  const top = stack[stack.length - 1];
 
   return (
     <View style={s.root}>
-      <StatusBar style="light" backgroundColor={C.surface} />
+      <StatusBar style="light" backgroundColor={C.bg} />
       {!token || !me ? (
         <AuthScreen server={server} setServer={setServer} onAuthed={onAuthed} />
-      ) : screen.name === 'chat' ? (
-        <ConversationScreen
-          key={screen.chat.id}
-          api={api} me={me} chat={screen.chat} wsEvent={wsEvent}
-          typingUsers={typingUsers} presence={presence} sendTyping={sendTyping}
-          onBack={() => { setScreen({ name: 'home' }); refreshChats(); }}
-          onChatUpdated={refreshChats}
-        />
-      ) : screen.name === 'newChat' ? (
-        <NewChatScreen api={api} onBack={() => setScreen({ name: 'home' })} onOpenChat={openChat}
-          onNavigate={(name) => setScreen({ name })} />
-      ) : screen.name === 'newGroup' ? (
-        <NewGroupScreen api={api} onBack={() => setScreen({ name: 'home' })} onOpenChat={openChat} />
-      ) : screen.name === 'newChannel' ? (
-        <NewChannelScreen api={api} onBack={() => setScreen({ name: 'home' })} onOpenChat={openChat} />
-      ) : screen.name === 'contacts' ? (
-        <ContactsScreen api={api} onBack={() => setScreen({ name: 'home' })} onOpenChat={openChat} />
-      ) : screen.name === 'profile' ? (
-        <ProfileScreen api={api} me={me} setMe={setMe} server={server} setServer={setServer}
-          onBack={() => setScreen({ name: 'home' })} onLogout={logout} />
+      ) : top ? (
+        top.name === 'chat' ? (
+          <ConversationScreen key={String(top.chat.id)} ctx={ctx} pop={pop} chat={top.chat} />
+        ) : top.name === 'info' ? (
+          <InfoScreen ctx={ctx} pop={pop} chat={top.chat} />
+        ) : top.name === 'newChat' ? (
+          <NewChatScreen ctx={ctx} pop={pop} />
+        ) : top.name === 'contacts' ? (
+          <ContactsScreen ctx={ctx} pop={pop} />
+        ) : top.name === 'newGroup' ? (
+          <NewGroupScreen ctx={ctx} pop={pop} />
+        ) : top.name === 'newChannel' ? (
+          <NewChannelScreen ctx={ctx} pop={pop} />
+        ) : top.name === 'newBroadcast' ? (
+          <NewBroadcastScreen ctx={ctx} pop={pop} />
+        ) : top.name === 'broadcast' ? (
+          <BroadcastScreen ctx={ctx} pop={pop} broadcast={top.broadcast} />
+        ) : top.name === 'postStatus' ? (
+          <PostStatusScreen ctx={ctx} pop={pop} initial={top.initial} />
+        ) : top.name === 'exploreChannels' ? (
+          <ExploreChannelsScreen ctx={ctx} pop={pop} />
+        ) : top.name === 'editProfile' ? (
+          <EditProfileScreen ctx={ctx} pop={pop} />
+        ) : top.name === 'privacy' ? (
+          <PrivacyScreen ctx={ctx} pop={pop} />
+        ) : top.name === 'starred' ? (
+          <StarredScreen ctx={ctx} pop={pop} />
+        ) : top.name === 'notifications' ? (
+          <ToggleSettingsScreen ctx={ctx} pop={pop} kind="notifications" />
+        ) : top.name === 'chatSettings' ? (
+          <ToggleSettingsScreen ctx={ctx} pop={pop} kind="chats" />
+        ) : null
       ) : (
-        <HomeScreen
-          api={api} me={me} chats={chats} typingChats={typingChats}
-          onOpenChat={openChat} onNavigate={(name) => setScreen({ name })}
-          refreshing={refreshing}
-          onRefresh={async () => { setRefreshing(true); await refreshChats(); setRefreshing(false); }}
-        />
+        <>
+          {tab === 'chats' && <ChatsTab ctx={ctx} />}
+          {tab === 'updates' && <UpdatesTab ctx={ctx} />}
+          {tab === 'communities' && <CommunitiesTab ctx={ctx} />}
+          {tab === 'calls' && <CallsTab ctx={ctx} />}
+          {tab === 'you' && <YouTab ctx={ctx} />}
+          <BottomNav ctx={ctx} />
+        </>
       )}
     </View>
   );
 }
 
-// ---------- styles ----------
+/* ---------------- styles (WhatsApp Android measurements, dp/sp) ---------------- */
 const s = StyleSheet.create({
-  root: { flex: 1, backgroundColor: C.bg, paddingTop: Platform.OS === 'android' ? 28 : 48 },
-  header: { flexDirection: 'row', alignItems: 'center', backgroundColor: C.surface, paddingHorizontal: 14, paddingVertical: 12, gap: 8 },
-  headerTitle: { color: C.text, fontSize: 20, fontWeight: '700' },
-  headerSub: { color: C.muted, fontSize: 13 },
-  tabs: { flexDirection: 'row', backgroundColor: C.surface },
-  tab: { flex: 1, alignItems: 'center', paddingVertical: 12, borderBottomWidth: 3, borderBottomColor: 'transparent' },
-  tabActive: { borderBottomColor: C.accent },
-  tabText: { color: C.muted, fontWeight: '700', fontSize: 14, textTransform: 'uppercase' },
-  searchWrap: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: C.input, margin: 12, borderRadius: 24, paddingHorizontal: 14, paddingVertical: 4 },
-  searchInput: { flex: 1, color: C.text, fontSize: 16, paddingVertical: 8 },
-  row: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingTop: 12 },
+  root: { flex: 1, backgroundColor: C.bg, paddingTop: TOP_INSET },
+  mainHeader: {
+    height: 60, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    paddingLeft: 16, paddingRight: 6, backgroundColor: C.bg,
+  },
+  mainTitle: { color: C.text, fontSize: 22, fontWeight: '600' },
+  screenHeader: {
+    minHeight: 56, flexDirection: 'row', alignItems: 'center',
+    paddingLeft: 10, paddingRight: 6, paddingVertical: 6, backgroundColor: C.surface,
+  },
+  screenTitle: { color: C.text, fontSize: 19, fontWeight: '600' },
+  screenSub: { color: C.muted, fontSize: 13 },
+  searchPill: {
+    height: 40, borderRadius: 24, backgroundColor: C.raised, marginVertical: 6,
+    flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 8, gap: 10,
+  },
+  searchInput: { flex: 1, color: C.text, fontSize: 16, paddingVertical: 0 },
+  chip: {
+    height: 32, borderRadius: 16, backgroundColor: C.chip,
+    paddingHorizontal: 14, alignItems: 'center', justifyContent: 'center',
+  },
+  chipActive: { backgroundColor: C.chipActive },
+  chipText: { color: C.muted, fontSize: 14, fontWeight: '500' },
+  sectionLabel: {
+    color: C.muted, fontSize: 14, fontWeight: '600',
+    paddingHorizontal: 16, marginTop: 18, marginBottom: 6,
+  },
+  row: {
+    flexDirection: 'row', alignItems: 'center', minHeight: 72,
+    paddingLeft: 12, paddingRight: 14, paddingVertical: 8,
+  },
+  rowBody: { flex: 1, marginLeft: 15, justifyContent: 'center', minHeight: 56 },
+  rowDivider: { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: C.divider, paddingBottom: 4 },
   rowTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
-  rowTitle: { color: C.text, fontSize: 17, fontWeight: '600', flexShrink: 1 },
+  rowTitle: { color: C.text, fontSize: 17, fontWeight: '500', flexShrink: 1 },
   rowTime: { color: C.muted, fontSize: 12 },
-  rowPreview: { color: C.muted, fontSize: 14, flex: 1 },
-  badge: { backgroundColor: C.accent, borderRadius: 12, minWidth: 22, height: 22, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 6 },
-  badgeText: { color: '#0B141A', fontSize: 12, fontWeight: '800' },
-  fab: { position: 'absolute', right: 18, bottom: 22, width: 58, height: 58, borderRadius: 18, backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center', elevation: 6 },
-  roundBtn: { width: 48, height: 48, borderRadius: 24, alignItems: 'center', justifyContent: 'center' },
-  empty: { alignItems: 'center', padding: 36, gap: 8 },
-  emptyTitle: { color: C.text, fontSize: 18, fontWeight: '700' },
+  rowPreview: { color: C.muted, fontSize: 14, flexShrink: 1 },
+  badge: {
+    backgroundColor: C.accent, borderRadius: 10, minWidth: 20, height: 20,
+    alignItems: 'center', justifyContent: 'center', paddingHorizontal: 6, marginLeft: 6,
+  },
+  badgeText: { color: '#0B141A', fontSize: 12, fontWeight: '700' },
+  plusBadge: {
+    position: 'absolute', right: -2, bottom: -2, width: 22, height: 22, borderRadius: 11,
+    backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center',
+    borderWidth: 2, borderColor: C.bg,
+  },
+  fab: {
+    position: 'absolute', right: 16, bottom: 20, width: 56, height: 56, borderRadius: 16,
+    backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center', elevation: 6,
+    shadowColor: '#000', shadowOpacity: 0.35, shadowRadius: 6, shadowOffset: { width: 0, height: 3 },
+  },
+  fabSecondary: { backgroundColor: C.raised },
+  fabSecondaryWrap: {
+    position: 'absolute', right: 22, bottom: 88, width: 44, height: 44, borderRadius: 14,
+    backgroundColor: C.raised, alignItems: 'center', justifyContent: 'center', elevation: 4,
+  },
+  roundBtn: { width: 49, height: 49, borderRadius: 24.5, alignItems: 'center', justifyContent: 'center' },
+  bottomNav: {
+    height: 64, flexDirection: 'row', backgroundColor: C.surface,
+    borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.divider, paddingBottom: 4,
+  },
+  navItem: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 2 },
+  navPill: {
+    width: 56, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center',
+  },
+  navLabel: { color: C.text, fontSize: 12 },
+  navBadge: {
+    position: 'absolute', top: -2, right: 6, backgroundColor: C.accent, borderRadius: 9,
+    minWidth: 18, height: 18, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4,
+  },
+  navBadgeText: { color: '#0B141A', fontSize: 11, fontWeight: '700' },
+  menuCard: {
+    position: 'absolute', top: TOP_INSET + 6, right: 8, minWidth: 210,
+    backgroundColor: C.raised, borderRadius: 12, paddingVertical: 8, elevation: 8,
+    shadowColor: '#000', shadowOpacity: 0.4, shadowRadius: 10, shadowOffset: { width: 0, height: 4 },
+  },
+  menuRow: { paddingHorizontal: 18, paddingVertical: 13 },
+  menuText: { color: C.text, fontSize: 16 },
+  empty: { alignItems: 'center', padding: 36, gap: 10 },
+  emptyTitle: { color: C.text, fontSize: 18, fontWeight: '600', textAlign: 'center' },
   hint: { color: C.muted, fontSize: 14, lineHeight: 20, marginBottom: 10 },
-  label: { color: C.accent, fontSize: 13, fontWeight: '700', marginBottom: 4 },
-  field: { backgroundColor: C.input, color: C.text, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 12, fontSize: 16, marginBottom: 12, width: '100%' },
-  primaryBtn: { backgroundColor: C.accent, borderRadius: 26, paddingVertical: 14, alignItems: 'center', marginVertical: 8, width: '100%' },
-  primaryBtnText: { color: '#0B141A', fontSize: 16, fontWeight: '800' },
+  hintCenter: { color: C.muted, fontSize: 14, lineHeight: 20, textAlign: 'center' },
+  label: { color: C.accent, fontSize: 13.5, fontWeight: '600', marginBottom: 2, marginTop: 14 },
+  field: {
+    backgroundColor: C.raised, color: C.text, borderRadius: 10, paddingHorizontal: 14,
+    paddingVertical: 13, fontSize: 16, marginBottom: 12, width: '100%',
+  },
+  underlineField: {
+    color: C.text, fontSize: 16, paddingVertical: 8, marginBottom: 6,
+    borderBottomWidth: 1.5, borderBottomColor: C.accent,
+  },
+  primaryBtn: {
+    backgroundColor: C.accentDim, borderRadius: 24, height: 48, alignItems: 'center',
+    justifyContent: 'center', marginVertical: 8, paddingHorizontal: 24,
+  },
+  primaryBtnText: { color: '#fff', fontSize: 16, fontWeight: '600' },
   link: { color: C.accent, fontSize: 15, marginTop: 14, textAlign: 'center' },
-  authWrap: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: 26 },
-  logoBubble: { width: 92, height: 92, borderRadius: 28, backgroundColor: C.header, alignItems: 'center', justifyContent: 'center', marginBottom: 14 },
-  logoB: { color: '#fff', fontSize: 52, fontWeight: '900' },
-  appName: { color: C.text, fontSize: 34, fontWeight: '900' },
+  authWrap: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: 28 },
+  logoBubble: {
+    width: 88, height: 88, borderRadius: 44, backgroundColor: C.accent,
+    alignItems: 'center', justifyContent: 'center', marginBottom: 16,
+  },
+  logoB: { color: '#0B141A', fontSize: 48, fontWeight: '700' },
+  appName: { color: C.text, fontSize: 32, fontWeight: '700' },
   authSub: { color: C.muted, fontSize: 16, marginVertical: 18 },
-  bubbleWrap: { marginBottom: 8 },
-  bubble: { maxWidth: '82%', borderRadius: 10, paddingHorizontal: 10, paddingTop: 7, paddingBottom: 5 },
-  senderName: { color: '#F6C453', fontSize: 13, fontWeight: '700', marginBottom: 2 },
+  settingsRow: {
+    flexDirection: 'row', alignItems: 'center', minHeight: 64,
+    paddingHorizontal: 16, paddingVertical: 8,
+  },
+  settingsTitle: { color: C.text, fontSize: 16.5 },
+  dateChipWrap: { alignItems: 'center', marginVertical: 10 },
+  dateChip: {
+    backgroundColor: C.raised, color: C.muted, fontSize: 12.5, fontWeight: '500',
+    paddingHorizontal: 12, paddingVertical: 5, borderRadius: 8, overflow: 'hidden',
+  },
+  pinnedBanner: {
+    flexDirection: 'row', alignItems: 'center', gap: 10, backgroundColor: C.surface,
+    paddingHorizontal: 14, paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: C.divider,
+  },
+  bubbleWrap: { paddingHorizontal: 2 },
+  bubble: {
+    borderRadius: 8, paddingHorizontal: 8, paddingTop: 6, paddingBottom: 6,
+    elevation: 1, shadowColor: '#000', shadowOpacity: 0.18, shadowRadius: 1.5,
+    shadowOffset: { width: 0, height: 1 },
+  },
+  senderName: { fontSize: 13, fontWeight: '700', marginBottom: 2 },
   msgText: { color: C.text, fontSize: 16, lineHeight: 21 },
-  msgImage: { width: 240, height: 240, borderRadius: 8, marginBottom: 4 },
-  metaRow: { flexDirection: 'row', alignSelf: 'flex-end', alignItems: 'center', gap: 4, marginTop: 2 },
-  meta: { color: '#A7C4BC', fontSize: 11 },
-  tick: { color: '#A7C4BC', fontSize: 12, fontWeight: '700' },
-  quote: { backgroundColor: 'rgba(0,0,0,0.25)', borderLeftWidth: 4, borderLeftColor: C.accent, borderRadius: 6, padding: 7, marginBottom: 5 },
+  msgImage: { width: 248, height: 248, borderRadius: 6 },
+  metaRow: { flexDirection: 'row', alignSelf: 'flex-end', alignItems: 'center', gap: 3, marginTop: 1, marginLeft: 14 },
+  meta: { color: 'rgba(233,237,239,0.65)', fontSize: 11 },
+  quote: {
+    backgroundColor: 'rgba(0,0,0,0.22)', borderLeftWidth: 4, borderLeftColor: C.accent,
+    borderRadius: 6, paddingHorizontal: 8, paddingVertical: 5, marginBottom: 4, minWidth: 160,
+  },
   quoteName: { color: C.accent, fontSize: 13, fontWeight: '700' },
-  quoteBody: { color: C.muted, fontSize: 13 },
-  reactPill: { backgroundColor: C.inc, borderRadius: 12, paddingHorizontal: 8, paddingVertical: 2, marginTop: -6, borderWidth: 1, borderColor: C.bg },
-  voiceRow: { flexDirection: 'row', alignItems: 'center', gap: 8, minWidth: 210, paddingVertical: 2 },
-  voiceBars: { flexDirection: 'row', alignItems: 'center', gap: 2.5, flex: 1 },
-  replyBar: { flexDirection: 'row', alignItems: 'center', backgroundColor: C.surface, marginHorizontal: 10, borderRadius: 10, padding: 10, gap: 8 },
-  composer: { flexDirection: 'row', alignItems: 'flex-end', padding: 8, gap: 8 },
-  composerBox: { flex: 1, flexDirection: 'row', alignItems: 'flex-end', backgroundColor: C.input, borderRadius: 26, paddingLeft: 16, paddingRight: 6, paddingVertical: 4 },
-  composerInput: { flex: 1, color: C.text, fontSize: 16, maxHeight: 120, paddingVertical: 8 },
-  sendBtn: { width: 50, height: 50, borderRadius: 25, backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center' },
-  channelNote: { backgroundColor: C.surface, margin: 14, borderRadius: 10, padding: 14, alignItems: 'center' },
-  modalBg: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'center', padding: 28 },
-  actionSheet: { backgroundColor: C.inc, borderRadius: 16, padding: 12 },
-  reactRow: { flexDirection: 'row', justifyContent: 'space-around', paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: C.divider, marginBottom: 6 },
-  actionRow: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingVertical: 13, paddingHorizontal: 8 },
+  quoteBody: { color: C.muted, fontSize: 13.5 },
+  reactPill: {
+    backgroundColor: C.raised, borderRadius: 12, paddingHorizontal: 7, paddingVertical: 2,
+    marginTop: -7, borderWidth: 1.5, borderColor: C.bg, zIndex: 2,
+  },
+  voiceRow: { flexDirection: 'row', alignItems: 'center', gap: 8, minWidth: 232, paddingVertical: 2 },
+  voiceBars: { flexDirection: 'row', alignItems: 'center', gap: 2, flex: 1 },
+  replyBar: {
+    flexDirection: 'row', alignItems: 'center', backgroundColor: C.surface,
+    marginHorizontal: 8, marginTop: 6, borderRadius: 12, padding: 10, gap: 8,
+    borderLeftWidth: 4, borderLeftColor: C.accent,
+  },
+  composer: { flexDirection: 'row', alignItems: 'flex-end', paddingHorizontal: 6, paddingVertical: 6, gap: 6 },
+  composerBox: {
+    flex: 1, flexDirection: 'row', alignItems: 'center', backgroundColor: C.raised,
+    borderRadius: 24, minHeight: 48, paddingLeft: 10, paddingRight: 8, paddingVertical: 4,
+  },
+  composerInput: { flex: 1, color: C.text, fontSize: 16, maxHeight: 120, paddingVertical: 6, paddingHorizontal: 4 },
+  sendBtn: {
+    width: 48, height: 48, borderRadius: 24, backgroundColor: C.accent,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  channelNote: {
+    backgroundColor: C.surface, margin: 14, borderRadius: 12, padding: 14, alignItems: 'center',
+  },
+  modalBg: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'center', paddingHorizontal: 28 },
+  reactRow: {
+    flexDirection: 'row', justifyContent: 'space-between', backgroundColor: C.raised,
+    borderRadius: 28, paddingHorizontal: 10, paddingVertical: 6, marginBottom: 10,
+  },
+  actionSheet: { backgroundColor: C.raised, borderRadius: 16, paddingVertical: 8, paddingHorizontal: 6 },
+  actionRow: { flexDirection: 'row', alignItems: 'center', gap: 16, paddingHorizontal: 12, paddingVertical: 13 },
   actionText: { color: C.text, fontSize: 16 },
 });

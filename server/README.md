@@ -31,10 +31,14 @@ enough to try the API and run the tests.
 | `PORT` | No (default `3000`) | Port to bind on `0.0.0.0` |
 | `DATABASE_URL` | For production | Neon/Postgres connection string. On boot the server creates the `berachat` schema and tables if they don't exist. Without it, in-memory fallback. |
 | `TOKEN_SECRET` | **Yes in production** | Secret used to sign auth tokens (HMAC-SHA256). If unset, a dev default is used — never ship that. `JWT_SECRET` is accepted as an alias. |
-| `CASPER_API_URL` | No | Casper endpoint Bera AI calls to generate replies. The server POSTs `{message, prompt, username}` as JSON and accepts `reply` / `response` / `message` / `data.reply` / OpenAI-style `choices[0].message.content` in the response. |
+| `GROQ_API_KEY` | No | Bera AI's brain. When set, replies come from Groq chat completions (system prompt + last ~10 DM messages). Never logged. |
+| `GROQ_MODEL` | No (default `llama-3.3-70b-versatile`) | Groq model name. |
+| `GROQ_BASE_URL` | No (default `https://api.groq.com/openai/v1`) | Groq API base; `/chat/completions` is appended. Override for tests/mocks. |
+| `CASPER_API_URL` | No | Casper fallback endpoint for Bera AI replies (used when Groq is unset or fails). The server POSTs `{message, prompt, username}` as JSON and accepts `reply` / `response` / `message` / `data.reply` / OpenAI-style `choices[0].message.content` in the response. |
 | `CASPER_API_KEY` | No | Sent as `Authorization: Bearer <key>` to the Casper endpoint. |
 
-If Casper is not configured (or the call fails), Bera AI replies with an
+Brain ladder: Groq → Casper → canned. If neither is configured (or both
+calls fail), Bera AI replies with an
 honest canned message saying its AI brain isn't connected yet — it never
 pretends to have answered.
 

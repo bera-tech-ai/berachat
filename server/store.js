@@ -9,18 +9,35 @@
  * IDs are app-generated UUID strings and timestamps are ISO strings at this
  * boundary, so both stores return identical shapes:
  *   user    {id, username, passwordHash, phone, name, about, photoUrl,
- *            isSystem, lastSeenAt, createdAt}
+ *            isSystem, lastSeenAt, createdAt, privacy{lastSeen,photo,about}}
  *   chat    {id, type, name, description, ownerId, createdAt}
- *   member  {chatId, userId, role, archived, muted, lastReadAt, joinedAt}
+ *   member  {chatId, userId, role, archived, muted, pinned, lastReadAt, joinedAt}
  *   message {id, chatId, senderId, type, body, mediaUrl, replyToId,
- *            editedAt, deleted, createdAt}
+ *            editedAt, deleted, pinned, createdAt}
  *   reaction{messageId, userId, emoji}
+ *   status  {id, userId, type, text, mediaUrl, bg, createdAt, expiresAt}
+ *   statusView {statusId, viewerId, viewedAt}
+ *   broadcast {id, ownerId, name, memberIds, createdAt}
+ *   starred {userId, messageId, createdAt}
  */
 const crypto = require('crypto');
 
 const uuid = () => crypto.randomUUID();
 const nowIso = () => new Date().toISOString();
 const toIso = (v) => (v == null ? null : v instanceof Date ? v.toISOString() : new Date(v).toISOString());
+
+const DEFAULT_PRIVACY = { lastSeen: 'everyone', photo: 'everyone', about: 'everyone' };
+/** Privacy values are 'everyone' | 'nobody'; anything else fails closed to 'nobody'
+ *  when explicitly set, and missing keys default to 'everyone'. */
+function normalizePrivacy(privacy, base = DEFAULT_PRIVACY) {
+  const out = { ...base };
+  if (privacy && typeof privacy === 'object') {
+    for (const k of ['lastSeen', 'photo', 'about']) {
+      if (privacy[k] !== undefined) out[k] = privacy[k] === 'everyone' ? 'everyone' : 'nobody';
+    }
+  }
+  return out;
+}
 
 /* ------------------------------------------------------------------ */
 /* In-memory store                                                     */
@@ -34,6 +51,11 @@ class MemoryStore {
     this.messages = new Map();
     this.reactions = []; // {messageId,userId,emoji}
     this.blocks = []; // {blockerId,blockedId}
+    this.statuses = new Map();
+    this.statusViews = []; // {statusId,viewerId,viewedAt}
+    this.broadcasts = new Map();
+    this.broadcastMembers = []; // {broadcastId,userId}
+    this.starred = []; // {userId,messageId,createdAt}
   }
 
   async init() {}
@@ -41,6 +63,7 @@ class MemoryStore {
   /* users */
   async createUser(u) {
     const user = { about: '', photoUrl: null, isSystem: false, lastSeenAt: null, ...u, id: u.id || uuid(), createdAt: u.createdAt || nowIso() };
+    user.privacy = normalizePrivacy(u.privacy);
     this.users.set(user.id, user);
     return { ...user };
   }
@@ -80,7 +103,7 @@ class MemoryStore {
   async addMember(chatId, userId, role = 'member') {
     let m = this.members.find((x) => x.chatId === chatId && x.userId === userId);
     if (!m) {
-      m = { chatId, userId, role, archived: false, muted: false, lastReadAt: null, joinedAt: nowIso() };
+      m = { chatId, userId, role, archived: false, muted: false, pinned: false, lastReadAt: null, joinedAt: nowIso() };
       this.members.push(m);
     }
     return { ...m };
@@ -110,6 +133,7 @@ class MemoryStore {
     if (!m) return null;
     if (fields.archived !== undefined) m.archived = !!fields.archived;
     if (fields.muted !== undefined) m.muted = !!fields.muted;
+    if (fields.pinned !== undefined) m.pinned = !!fields.pinned;
     if (fields.lastReadAt !== undefined) m.lastReadAt = fields.lastReadAt;
     return { ...m };
   }
@@ -118,7 +142,7 @@ class MemoryStore {
   async createMessage(msg) {
     const message = {
       type: 'text', body: null, mediaUrl: null, replyToId: null,
-      editedAt: null, deleted: false, ...msg,
+      editedAt: null, deleted: false, pinned: false, ...msg,
       id: msg.id || uuid(), createdAt: msg.createdAt || nowIso(),
     };
     this.messages.set(message.id, message);
@@ -185,6 +209,103 @@ class MemoryStore {
   async listBlocks(blockerId) {
     return this.blocks.filter((b) => b.blockerId === blockerId).map((b) => b.blockedId);
   }
+  async listBlockedEitherIds(userId) {
+    const ids = new Set();
+    for (const b of this.blocks) {
+      if (b.blockerId === userId) ids.add(b.blockedId);
+      if (b.blockedId === userId) ids.add(b.blockerId);
+    }
+    return [...ids];
+  }
+
+  /* pinned message */
+  async getPinnedMessage(chatId) {
+    const list = [...this.messages.values()]
+      .filter((m) => m.chatId === chatId && m.pinned && !m.deleted)
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+    return list.length ? { ...list[list.length - 1] } : null;
+  }
+
+  /* statuses */
+  async createStatus(st) {
+    const status = {
+      text: null, mediaUrl: null, bg: null, ...st,
+      id: st.id || uuid(), createdAt: st.createdAt || nowIso(),
+    };
+    this.statuses.set(status.id, status);
+    return { ...status };
+  }
+  async getStatus(id) { const st = this.statuses.get(id); return st ? { ...st } : null; }
+  async listActiveStatuses(now = nowIso()) {
+    return [...this.statuses.values()]
+      .filter((st) => st.expiresAt > now)
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0))
+      .map((st) => ({ ...st }));
+  }
+  async deleteStatus(id) { return this.statuses.delete(id); }
+  async addStatusView(statusId, viewerId) {
+    let v = this.statusViews.find((x) => x.statusId === statusId && x.viewerId === viewerId);
+    if (!v) {
+      v = { statusId, viewerId, viewedAt: nowIso() };
+      this.statusViews.push(v);
+    }
+    return { ...v };
+  }
+  async listStatusViews(statusId) {
+    return this.statusViews.filter((v) => v.statusId === statusId).map((v) => ({ ...v }));
+  }
+  async listStatusViewsForStatuses(statusIds) {
+    const set = new Set(statusIds);
+    return this.statusViews.filter((v) => set.has(v.statusId)).map((v) => ({ ...v }));
+  }
+
+  /* broadcast lists */
+  async createBroadcast(b) {
+    const broadcast = { id: b.id || uuid(), ownerId: b.ownerId, name: b.name, createdAt: b.createdAt || nowIso() };
+    this.broadcasts.set(broadcast.id, broadcast);
+    for (const userId of [...new Set(b.memberIds || [])]) {
+      this.broadcastMembers.push({ broadcastId: broadcast.id, userId });
+    }
+    return this.getBroadcast(broadcast.id);
+  }
+  async getBroadcast(id) {
+    const b = this.broadcasts.get(id);
+    if (!b) return null;
+    return {
+      ...b,
+      memberIds: this.broadcastMembers.filter((m) => m.broadcastId === id).map((m) => m.userId),
+    };
+  }
+  async listBroadcasts(ownerId) {
+    const out = [];
+    for (const b of this.broadcasts.values()) {
+      if (b.ownerId === ownerId) out.push(await this.getBroadcast(b.id));
+    }
+    return out.sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+  }
+  async deleteBroadcast(id) {
+    this.broadcastMembers = this.broadcastMembers.filter((m) => m.broadcastId !== id);
+    return this.broadcasts.delete(id);
+  }
+
+  /* starred messages */
+  async toggleStar(userId, messageId) {
+    const i = this.starred.findIndex((x) => x.userId === userId && x.messageId === messageId);
+    if (i >= 0) { this.starred.splice(i, 1); return false; }
+    this.starred.push({ userId, messageId, createdAt: nowIso() });
+    return true;
+  }
+  async listStarred(userId) {
+    return this.starred.filter((x) => x.userId === userId)
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+      .map((x) => ({ ...x }));
+  }
+  async starredMessageIds(userId, messageIds) {
+    const set = messageIds ? new Set(messageIds) : null;
+    return this.starred
+      .filter((x) => x.userId === userId && (!set || set.has(x.messageId)))
+      .map((x) => x.messageId);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -242,6 +363,50 @@ CREATE TABLE IF NOT EXISTS berachat.reactions (
   emoji TEXT NOT NULL,
   PRIMARY KEY (message_id, user_id)
 );
+ALTER TABLE berachat.users ADD COLUMN IF NOT EXISTS privacy JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE berachat.chat_members ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE berachat.messages ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE TABLE IF NOT EXISTS berachat.statuses (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  type TEXT NOT NULL CHECK (type IN ('text','image','video')),
+  text TEXT,
+  media_url TEXT,
+  bg TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS berachat_statuses_expiry_idx
+  ON berachat.statuses (expires_at);
+CREATE INDEX IF NOT EXISTS berachat_statuses_user_idx
+  ON berachat.statuses (user_id, created_at);
+CREATE TABLE IF NOT EXISTS berachat.status_views (
+  status_id TEXT NOT NULL REFERENCES berachat.statuses(id) ON DELETE CASCADE,
+  viewer_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  viewed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (status_id, viewer_id)
+);
+CREATE TABLE IF NOT EXISTS berachat.broadcasts (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS berachat_broadcasts_owner_idx
+  ON berachat.broadcasts (owner_id, created_at);
+CREATE TABLE IF NOT EXISTS berachat.broadcast_members (
+  broadcast_id TEXT NOT NULL REFERENCES berachat.broadcasts(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  PRIMARY KEY (broadcast_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS berachat.starred (
+  user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  message_id TEXT NOT NULL REFERENCES berachat.messages(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS berachat_starred_user_idx
+  ON berachat.starred (user_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS berachat.blocks (
   blocker_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
   blocked_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
@@ -254,6 +419,7 @@ const mapUser = (r) => r && ({
   id: r.id, username: r.username, passwordHash: r.password_hash, phone: r.phone,
   name: r.name, about: r.about || '', photoUrl: r.photo_url, isSystem: !!r.is_system,
   lastSeenAt: toIso(r.last_seen_at), createdAt: toIso(r.created_at),
+  privacy: normalizePrivacy(r.privacy || {}),
 });
 const mapChat = (r) => r && ({
   id: r.id, type: r.type, name: r.name, description: r.description,
@@ -261,14 +427,23 @@ const mapChat = (r) => r && ({
 });
 const mapMember = (r) => r && ({
   chatId: r.chat_id, userId: r.user_id, role: r.role, archived: !!r.archived,
-  muted: !!r.muted, lastReadAt: toIso(r.last_read_at), joinedAt: toIso(r.joined_at),
+  muted: !!r.muted, pinned: !!r.pinned, lastReadAt: toIso(r.last_read_at), joinedAt: toIso(r.joined_at),
 });
 const mapMessage = (r) => r && ({
   id: r.id, chatId: r.chat_id, senderId: r.sender_id, type: r.type, body: r.body,
   mediaUrl: r.media_url, replyToId: r.reply_to_id, editedAt: toIso(r.edited_at),
-  deleted: !!r.deleted, createdAt: toIso(r.created_at),
+  deleted: !!r.deleted, pinned: !!r.pinned, createdAt: toIso(r.created_at),
 });
 const mapReaction = (r) => ({ messageId: r.message_id, userId: r.user_id, emoji: r.emoji });
+const mapStatus = (r) => r && ({
+  id: r.id, userId: r.user_id, type: r.type, text: r.text, mediaUrl: r.media_url,
+  bg: r.bg, createdAt: toIso(r.created_at), expiresAt: toIso(r.expires_at),
+});
+const mapStatusView = (r) => ({ statusId: r.status_id, viewerId: r.viewer_id, viewedAt: toIso(r.viewed_at) });
+const mapBroadcast = (r) => r && ({
+  id: r.id, ownerId: r.owner_id, name: r.name, createdAt: toIso(r.created_at),
+  memberIds: r.member_ids || [],
+});
 
 class PgStore {
   constructor(connectionString) {
@@ -292,10 +467,10 @@ class PgStore {
   /* users */
   async createUser(u) {
     const { rows } = await this.q(
-      `INSERT INTO berachat.users (id, username, password_hash, phone, name, about, photo_url, is_system)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      `INSERT INTO berachat.users (id, username, password_hash, phone, name, about, photo_url, is_system, privacy)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
       [u.id || uuid(), u.username, u.passwordHash, u.phone || null, u.name || null,
-       u.about || '', u.photoUrl || null, !!u.isSystem]
+       u.about || '', u.photoUrl || null, !!u.isSystem, JSON.stringify(normalizePrivacy(u.privacy))]
     );
     return mapUser(rows[0]);
   }
@@ -328,11 +503,14 @@ class PgStore {
     return rows.map(mapUser);
   }
   async updateUser(id, fields) {
-    const cols = { name: 'name', about: 'about', photoUrl: 'photo_url', lastSeenAt: 'last_seen_at' };
+    const cols = { name: 'name', about: 'about', photoUrl: 'photo_url', lastSeenAt: 'last_seen_at', privacy: 'privacy' };
     const sets = [];
     const vals = [];
     for (const [k, col] of Object.entries(cols)) {
-      if (fields[k] !== undefined) { vals.push(fields[k]); sets.push(`${col}=$${vals.length}`); }
+      if (fields[k] !== undefined) {
+        vals.push(k === 'privacy' ? JSON.stringify(normalizePrivacy(fields[k])) : fields[k]);
+        sets.push(`${col}=$${vals.length}`);
+      }
     }
     if (!sets.length) return this.getUserById(id);
     vals.push(id);
@@ -399,7 +577,7 @@ class PgStore {
     return mapChat(rows[0]) || null;
   }
   async setMemberState(chatId, userId, fields) {
-    const cols = { archived: 'archived', muted: 'muted', lastReadAt: 'last_read_at' };
+    const cols = { archived: 'archived', muted: 'muted', pinned: 'pinned', lastReadAt: 'last_read_at' };
     const sets = [];
     const vals = [];
     for (const [k, col] of Object.entries(cols)) {
@@ -454,7 +632,7 @@ class PgStore {
     return rows[0].n;
   }
   async updateMessage(id, fields) {
-    const cols = { body: 'body', editedAt: 'edited_at', deleted: 'deleted' };
+    const cols = { body: 'body', editedAt: 'edited_at', deleted: 'deleted', pinned: 'pinned' };
     const sets = [];
     const vals = [];
     for (const [k, col] of Object.entries(cols)) {
@@ -523,6 +701,144 @@ class PgStore {
     );
     return rows.map((r) => r.blocked_id);
   }
+  async listBlockedEitherIds(userId) {
+    const { rows } = await this.q(
+      `SELECT blocked_id AS id FROM berachat.blocks WHERE blocker_id=$1
+       UNION SELECT blocker_id AS id FROM berachat.blocks WHERE blocked_id=$1`,
+      [userId]
+    );
+    return rows.map((r) => r.id);
+  }
+
+  /* pinned message */
+  async getPinnedMessage(chatId) {
+    const { rows } = await this.q(
+      `SELECT * FROM berachat.messages
+        WHERE chat_id=$1 AND pinned = TRUE AND deleted = FALSE
+        ORDER BY created_at DESC LIMIT 1`,
+      [chatId]
+    );
+    return mapMessage(rows[0]) || null;
+  }
+
+  /* statuses */
+  async createStatus(st) {
+    const { rows } = await this.q(
+      `INSERT INTO berachat.statuses (id, user_id, type, text, media_url, bg, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [st.id || uuid(), st.userId, st.type, st.text || null, st.mediaUrl || null,
+       st.bg || null, st.expiresAt]
+    );
+    return mapStatus(rows[0]);
+  }
+  async getStatus(id) {
+    const { rows } = await this.q('SELECT * FROM berachat.statuses WHERE id=$1', [id]);
+    return mapStatus(rows[0]) || null;
+  }
+  async listActiveStatuses(now = nowIso()) {
+    const { rows } = await this.q(
+      'SELECT * FROM berachat.statuses WHERE expires_at > $1 ORDER BY created_at ASC', [now]
+    );
+    return rows.map(mapStatus);
+  }
+  async deleteStatus(id) {
+    const { rowCount } = await this.q('DELETE FROM berachat.statuses WHERE id=$1', [id]);
+    return rowCount > 0;
+  }
+  async addStatusView(statusId, viewerId) {
+    const { rows } = await this.q(
+      `INSERT INTO berachat.status_views (status_id, viewer_id) VALUES ($1,$2)
+       ON CONFLICT (status_id, viewer_id) DO UPDATE SET viewed_at = berachat.status_views.viewed_at
+       RETURNING *`,
+      [statusId, viewerId]
+    );
+    return mapStatusView(rows[0]);
+  }
+  async listStatusViews(statusId) {
+    const { rows } = await this.q(
+      'SELECT * FROM berachat.status_views WHERE status_id=$1 ORDER BY viewed_at ASC', [statusId]
+    );
+    return rows.map(mapStatusView);
+  }
+  async listStatusViewsForStatuses(statusIds) {
+    if (!statusIds.length) return [];
+    const { rows } = await this.q(
+      'SELECT * FROM berachat.status_views WHERE status_id = ANY($1)', [statusIds]
+    );
+    return rows.map(mapStatusView);
+  }
+
+  /* broadcast lists */
+  async createBroadcast(b) {
+    const id = b.id || uuid();
+    await this.q(
+      'INSERT INTO berachat.broadcasts (id, owner_id, name) VALUES ($1,$2,$3)',
+      [id, b.ownerId, b.name]
+    );
+    const memberIds = [...new Set(b.memberIds || [])];
+    if (memberIds.length) {
+      await this.q(
+        `INSERT INTO berachat.broadcast_members (broadcast_id, user_id)
+         SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING`,
+        [id, memberIds]
+      );
+    }
+    return this.getBroadcast(id);
+  }
+  async getBroadcast(id) {
+    const { rows } = await this.q(
+      `SELECT b.*, COALESCE(array_agg(m.user_id) FILTER (WHERE m.user_id IS NOT NULL), '{}') AS member_ids
+         FROM berachat.broadcasts b
+         LEFT JOIN berachat.broadcast_members m ON m.broadcast_id = b.id
+        WHERE b.id = $1 GROUP BY b.id`,
+      [id]
+    );
+    return mapBroadcast(rows[0]) || null;
+  }
+  async listBroadcasts(ownerId) {
+    const { rows } = await this.q(
+      `SELECT b.*, COALESCE(array_agg(m.user_id) FILTER (WHERE m.user_id IS NOT NULL), '{}') AS member_ids
+         FROM berachat.broadcasts b
+         LEFT JOIN berachat.broadcast_members m ON m.broadcast_id = b.id
+        WHERE b.owner_id = $1 GROUP BY b.id ORDER BY b.created_at ASC`,
+      [ownerId]
+    );
+    return rows.map(mapBroadcast);
+  }
+  async deleteBroadcast(id) {
+    const { rowCount } = await this.q('DELETE FROM berachat.broadcasts WHERE id=$1', [id]);
+    return rowCount > 0;
+  }
+
+  /* starred messages */
+  async toggleStar(userId, messageId) {
+    const { rowCount } = await this.q(
+      'DELETE FROM berachat.starred WHERE user_id=$1 AND message_id=$2', [userId, messageId]
+    );
+    if (rowCount > 0) return false;
+    await this.q(
+      `INSERT INTO berachat.starred (user_id, message_id) VALUES ($1,$2)
+       ON CONFLICT DO NOTHING`,
+      [userId, messageId]
+    );
+    return true;
+  }
+  async listStarred(userId) {
+    const { rows } = await this.q(
+      `SELECT user_id, message_id, created_at FROM berachat.starred
+        WHERE user_id=$1 ORDER BY created_at DESC`,
+      [userId]
+    );
+    return rows.map((r) => ({ userId: r.user_id, messageId: r.message_id, createdAt: toIso(r.created_at) }));
+  }
+  async starredMessageIds(userId, messageIds) {
+    if (messageIds && !messageIds.length) return [];
+    const params = [userId];
+    let where = 'user_id=$1';
+    if (messageIds) { params.push(messageIds); where += ` AND message_id = ANY($${params.length})`; }
+    const { rows } = await this.q(`SELECT message_id FROM berachat.starred WHERE ${where}`, params);
+    return rows.map((r) => r.message_id);
+  }
 }
 
 function createStore() {
@@ -531,4 +847,4 @@ function createStore() {
   return new MemoryStore();
 }
 
-module.exports = { createStore, MemoryStore, PgStore, uuid, nowIso };
+module.exports = { createStore, MemoryStore, PgStore, uuid, nowIso, normalizePrivacy, DEFAULT_PRIVACY };

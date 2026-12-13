@@ -4,10 +4,13 @@
  * Spawns the server with the in-memory store (no DATABASE_URL), then:
  * register 2 users, discover contacts, DM via REST, WebSocket receives the
  * message, group + channel post, edit/delete/react, read ticks, typing,
- * presence, upload, saved messages + Bera AI welcome/reply, archive/mute/block.
+ * presence, upload, saved messages + Bera AI welcome/reply, archive/mute/block,
+ * status post/view/viewers/reply/expiry, broadcast lists, star, pin chat/message,
+ * profile privacy, and the Groq brain against a local mock (GROQ_BASE_URL).
  * Exit code 0 = all passed.
  */
 const { spawn } = require('child_process');
+const http = require('http');
 const WebSocket = require('ws');
 
 const PORT = 3457;
@@ -30,6 +33,21 @@ async function api(method, pathName, { token, body, raw, contentType } = {}) {
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     body: raw !== undefined ? raw : body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* non-json */ }
+  return { status: res.status, json, text };
+}
+
+async function apiAt(base, method, pathName, { token, body } = {}) {
+  const res = await fetch(base + pathName, {
+    method,
+    headers: {
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
   let json = null;
@@ -74,6 +92,9 @@ async function main() {
   delete env.CASPER_API_KEY;
   delete env.CASPER_URL;
   delete env.CASPER_KEY;
+  delete env.GROQ_API_KEY;
+  delete env.GROQ_MODEL;
+  delete env.GROQ_BASE_URL;
   const child = spawn(process.execPath, ['server.js'], { cwd: __dirname, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let serverLog = '';
   child.stdout.on('data', (d) => { serverLog += d; });
@@ -286,6 +307,218 @@ async function main() {
     }
     check('Bera AI honest canned reply', !!aiReply, JSON.stringify(aiReply));
 
+    /* ---- status (24h) ---- */
+    const carol = await api('POST', '/api/register', {
+      body: { username: 'carol', password: 'carolpass', phone: '254700000003', name: 'Carol C' },
+    });
+    check('register carol', carol.status === 201 && !!carol.json.token);
+    const cTok = carol.json.token;
+    const cId = carol.json.user.id;
+
+    const stBad = await api('POST', '/api/status', { token: aTok, body: { type: 'text' } });
+    check('text status without text 400', stBad.status === 400);
+    const stBad2 = await api('POST', '/api/status', { token: aTok, body: { type: 'image' } });
+    check('image status without mediaUrl 400', stBad2.status === 400);
+
+    const st1 = await api('POST', '/api/status', {
+      token: aTok, body: { type: 'text', text: 'Habari status!', bg: '#075E54' },
+    });
+    check('post text status 201 + shape', st1.status === 201 && st1.json.status.type === 'text'
+      && st1.json.status.text === 'Habari status!' && st1.json.status.bg === '#075E54'
+      && st1.json.status.viewCount === 0 && st1.json.status.viewedByMe === false,
+      JSON.stringify(st1.json));
+    const ttlHours = (new Date(st1.json.status.expiresAt) - new Date(st1.json.status.createdAt)) / 3600000;
+    check('status expires in ~24h', ttlHours > 23.9 && ttlHours <= 24.01, String(ttlHours));
+    const stWs = await bWs.waitFor((e) => e.type === 'status:new' && e.status.id === st1.json.status.id)
+      .catch(() => null);
+    check('websocket status:new to bob', !!stWs && stWs.user.username === 'alice');
+
+    const stImg = await api('POST', '/api/status', {
+      token: aTok, body: { type: 'image', mediaUrl: upload.json.url, text: 'pic caption' },
+    });
+    check('post image status', stImg.status === 201 && stImg.json.status.mediaUrl === upload.json.url);
+    const stBob = await api('POST', '/api/status', {
+      token: bTok, body: { type: 'text', text: 'Bob status' },
+    });
+    check('bob posts status', stBob.status === 201);
+
+    const bobStatuses = await api('GET', '/api/status', { token: bTok });
+    const aliceGroup = bobStatuses.json.statuses.find((g) => g.user.id === aId);
+    check('GET /api/status grouped by user', bobStatuses.status === 200 && !!aliceGroup
+      && aliceGroup.items.length === 2 && aliceGroup.user.username === 'alice'
+      && 'avatarUrl' in aliceGroup.user, JSON.stringify(bobStatuses.json));
+    check('own status group first', bobStatuses.json.statuses[0].user.id === bId);
+    check('unviewed flag before view', aliceGroup.items[0].viewedByMe === false && aliceGroup.items[0].viewCount === 0);
+
+    const view = await api('POST', `/api/status/${st1.json.status.id}/view`, { token: bTok, body: {} });
+    check('view status', view.status === 200 && view.json.viewed === true && view.json.viewCount === 1);
+    const viewAgain = await api('POST', `/api/status/${st1.json.status.id}/view`, { token: bTok, body: {} });
+    check('re-view does not double count', viewAgain.status === 200 && viewAgain.json.viewCount === 1);
+    const bobStatuses2 = await api('GET', '/api/status', { token: bTok });
+    const aliceItem = bobStatuses2.json.statuses.find((g) => g.user.id === aId)
+      .items.find((i) => i.id === st1.json.status.id);
+    check('viewedByMe + viewCount after view', aliceItem.viewedByMe === true && aliceItem.viewCount === 1);
+
+    const viewers = await api('GET', `/api/status/${st1.json.status.id}/viewers`, { token: aTok });
+    check('owner sees viewers', viewers.status === 200 && viewers.json.viewers.length === 1
+      && viewers.json.viewers[0].user.id === bId && !!viewers.json.viewers[0].viewedAt,
+      JSON.stringify(viewers.json));
+    const viewersBob = await api('GET', `/api/status/${st1.json.status.id}/viewers`, { token: bTok });
+    check('non-owner viewers 403', viewersBob.status === 403);
+
+    const stReply = await api('POST', `/api/status/${st1.json.status.id}/reply`, {
+      token: bTok, body: { text: 'Nice status!' },
+    });
+    check('reply to status sends DM with context', stReply.status === 201
+      && stReply.json.chatId === dmId
+      && /Replied to your status/.test(stReply.json.message.body)
+      && /Habari status!/.test(stReply.json.message.body)
+      && /Nice status!/.test(stReply.json.message.body), JSON.stringify(stReply.json));
+    const stReplyWs = await aWs.waitFor((e) => e.type === 'message:new'
+      && e.message && /Nice status!/.test(e.message.body || '')).catch(() => null);
+    check('status reply over websocket to owner', !!stReplyWs);
+    const stReplyOwn = await api('POST', `/api/status/${st1.json.status.id}/reply`, {
+      token: aTok, body: { text: 'me' },
+    });
+    check('cannot reply to own status 400', stReplyOwn.status === 400);
+
+    const stShort = await api('POST', '/api/status', {
+      token: cTok, body: { type: 'text', text: 'gone soon', ttlMs: 30 },
+    });
+    check('short-ttl status posted', stShort.status === 201);
+    await sleep(120);
+    const afterExpiry = await api('GET', '/api/status', { token: aTok });
+    check('expired status not listed', !afterExpiry.json.statuses.some((g) => g.user.id === cId));
+    const viewExpired = await api('POST', `/api/status/${stShort.json.status.id}/view`, { token: aTok, body: {} });
+    check('view expired status 410', viewExpired.status === 410);
+
+    const stDel = await api('DELETE', `/api/status/${stImg.json.status.id}`, { token: bTok });
+    check('non-owner cannot delete status 403', stDel.status === 403);
+    const stDelOwn = await api('DELETE', `/api/status/${stImg.json.status.id}`, { token: aTok });
+    check('owner deletes status', stDelOwn.status === 200 && stDelOwn.json.ok === true);
+
+    /* ---- broadcast lists ---- */
+    const bcBad = await api('POST', '/api/broadcasts', { token: aTok, body: { name: 'Empty', memberIds: [] } });
+    check('broadcast without members 400', bcBad.status === 400);
+    const bc = await api('POST', '/api/broadcasts', {
+      token: aTok, body: { name: 'Friends', memberIds: [bId, cId, aId] },
+    });
+    check('create broadcast list (self excluded)', bc.status === 201 && bc.json.broadcast.name === 'Friends'
+      && bc.json.broadcast.memberCount === 2 && bc.json.broadcast.members.length === 2,
+      JSON.stringify(bc.json));
+    const bcId = bc.json.broadcast.id;
+    const bcList = await api('GET', '/api/broadcasts', { token: aTok });
+    check('list own broadcasts', bcList.status === 200 && bcList.json.broadcasts.some((b) => b.id === bcId));
+    const bcListBob = await api('GET', '/api/broadcasts', { token: bTok });
+    check('broadcast lists are owner-only (bob sees none)', bcListBob.json.broadcasts.length === 0);
+    const bcDelBob = await api('DELETE', `/api/broadcasts/${bcId}`, { token: bTok });
+    check('non-owner delete broadcast 404', bcDelBob.status === 404);
+    const bcSend = await api('POST', `/api/broadcasts/${bcId}/send`, {
+      token: aTok, body: { text: 'Broadcast hello everyone' },
+    });
+    check('broadcast send -> sent=2', bcSend.status === 200 && bcSend.json.sent === 2, JSON.stringify(bcSend.json));
+    const bobHist2 = await api('GET', `/api/chats/${dmId}/messages`, { token: bTok });
+    check('broadcast landed in bob DM individually',
+      bobHist2.json.messages.some((m) => m.body === 'Broadcast hello everyone'));
+    const carolChats = await api('GET', '/api/chats', { token: cTok });
+    const carolDm = carolChats.json.chats.find((c) => c.type === 'dm' && c.peer && c.peer.id === aId);
+    check('broadcast created DM for carol with message',
+      !!carolDm && carolDm.lastMessage && carolDm.lastMessage.body === 'Broadcast hello everyone',
+      JSON.stringify(carolDm && carolDm.lastMessage));
+    const bcDel = await api('DELETE', `/api/broadcasts/${bcId}`, { token: aTok });
+    check('delete own broadcast', bcDel.status === 200 && bcDel.json.ok === true);
+    const bcList2 = await api('GET', '/api/broadcasts', { token: aTok });
+    check('broadcast gone after delete', !bcList2.json.broadcasts.some((b) => b.id === bcId));
+
+    /* ---- star ---- */
+    const star1 = await api('POST', `/api/messages/${sent.json.message.id}/star`, { token: bTok, body: {} });
+    check('star message toggle on', star1.status === 200 && star1.json.starred === true);
+    const starred = await api('GET', '/api/starred', { token: bTok });
+    check('GET /api/starred with chat info', starred.status === 200 && starred.json.starred.length === 1
+      && starred.json.starred[0].id === sent.json.message.id
+      && starred.json.starred[0].starred === true
+      && starred.json.starred[0].chat && starred.json.starred[0].chat.id === dmId
+      && !!starred.json.starred[0].starredAt, JSON.stringify(starred.json));
+    const starredAlice = await api('GET', '/api/starred', { token: aTok });
+    check('starred is per-user (alice empty)', starredAlice.json.starred.length === 0);
+    const histStarred = await api('GET', `/api/chats/${dmId}/messages`, { token: bTok });
+    check('message.starred flag in history',
+      histStarred.json.messages.find((m) => m.id === sent.json.message.id).starred === true);
+    const star2 = await api('POST', `/api/messages/${sent.json.message.id}/star`, { token: bTok, body: {} });
+    check('star toggle off', star2.status === 200 && star2.json.starred === false);
+    const starred2 = await api('GET', '/api/starred', { token: bTok });
+    check('starred empty after unstar', starred2.json.starred.length === 0);
+
+    /* ---- pin chat ---- */
+    const pinChat = await api('POST', `/api/chats/${dmId}/pin`, { token: bTok, body: {} });
+    check('pin chat toggle on', pinChat.status === 200 && pinChat.json.pinned === true);
+    const bobChatsPinned = await api('GET', '/api/chats', { token: bTok });
+    check('pinned chat first + pinned flag', bobChatsPinned.json.chats[0].id === dmId
+      && bobChatsPinned.json.chats[0].pinned === true,
+      JSON.stringify(bobChatsPinned.json.chats.map((c) => [c.id === dmId, c.pinned])));
+    const aliceChatsPin = await api('GET', '/api/chats', { token: aTok });
+    check('pin chat is per-user (alice unpinned)',
+      aliceChatsPin.json.chats.find((c) => c.id === dmId).pinned === false);
+    const unpinChat = await api('POST', `/api/chats/${dmId}/pin`, { token: bTok, body: {} });
+    check('pin chat toggle off', unpinChat.status === 200 && unpinChat.json.pinned === false);
+
+    /* ---- pin message ---- */
+    const pinMsg = await api('POST', `/api/messages/${sent.json.message.id}/pin`, { token: bTok, body: {} });
+    check('pin message toggle on', pinMsg.status === 200 && pinMsg.json.pinned === true
+      && pinMsg.json.pinnedMessageId === sent.json.message.id, JSON.stringify(pinMsg.json));
+    const pinWs = await aWs.waitFor((e) => e.type === 'message:pin'
+      && e.messageId === sent.json.message.id && e.pinned === true).catch(() => null);
+    check('websocket message:pin', !!pinWs);
+    const histPinned = await api('GET', `/api/chats/${dmId}/messages`, { token: aTok });
+    check('pinnedMessageId + message.pinned in history', histPinned.json.pinnedMessageId === sent.json.message.id
+      && histPinned.json.messages.find((m) => m.id === sent.json.message.id).pinned === true);
+    const chatDetail = await api('GET', `/api/chats/${dmId}`, { token: aTok });
+    check('GET /api/chats/:id detail with pinnedMessageId', chatDetail.status === 200
+      && chatDetail.json.chat.id === dmId
+      && chatDetail.json.chat.pinnedMessageId === sent.json.message.id);
+    const unpinMsg = await api('POST', `/api/messages/${sent.json.message.id}/pin`, { token: aTok, body: {} });
+    check('unpin message', unpinMsg.status === 200 && unpinMsg.json.pinned === false
+      && unpinMsg.json.pinnedMessageId === null);
+
+    /* ---- profile + privacy ---- */
+    const prof = await api('PATCH', '/api/me', {
+      token: aTok, body: { avatarUrl: '/media/avatar-alice.png', about: 'Alice about text' },
+    });
+    check('PATCH avatarUrl alias', prof.status === 200
+      && prof.json.user.avatarUrl === '/media/avatar-alice.png'
+      && prof.json.user.photoUrl === '/media/avatar-alice.png', JSON.stringify(prof.json.user));
+    const searchAlice = await api('GET', '/api/users/search?q=alice', { token: bTok });
+    const aliceSeen = searchAlice.json.users.find((u) => u.id === aId);
+    check('photo/about visible by default (privacy everyone)',
+      aliceSeen.avatarUrl === '/media/avatar-alice.png' && aliceSeen.about === 'Alice about text');
+    const priv = await api('PATCH', '/api/me', {
+      token: aTok, body: { privacy: { photo: 'nobody', about: 'nobody', lastSeen: 'nobody' } },
+    });
+    check('PATCH privacy saved + returned to owner', priv.status === 200
+      && priv.json.user.privacy.photo === 'nobody'
+      && priv.json.user.privacy.about === 'nobody'
+      && priv.json.user.privacy.lastSeen === 'nobody'
+      && priv.json.user.avatarUrl === '/media/avatar-alice.png');
+    const searchAlice2 = await api('GET', '/api/users/search?q=alice', { token: bTok });
+    const aliceHidden = searchAlice2.json.users.find((u) => u.id === aId);
+    check('privacy nobody hides photo/about/lastSeen/online from others',
+      aliceHidden.photoUrl === null && aliceHidden.avatarUrl === null
+      && aliceHidden.about === '' && aliceHidden.lastSeenAt === null
+      && aliceHidden.online === false, JSON.stringify(aliceHidden));
+    const mePriv = await api('GET', '/api/me', { token: aTok });
+    check('owner still sees own photo/about', mePriv.json.user.avatarUrl === '/media/avatar-alice.png'
+      && mePriv.json.user.about === 'Alice about text');
+    await api('PATCH', '/api/me', {
+      token: aTok, body: { privacy: { photo: 'everyone', about: 'everyone', lastSeen: 'everyone' } },
+    });
+
+    /* video upload (for video status) */
+    const vidUpload = await api('POST', '/api/upload', {
+      token: aTok, raw: Buffer.from([0, 0, 0, 24, 102, 116, 121, 112]), contentType: 'video/mp4',
+    });
+    check('upload video returns /media URL', vidUpload.status === 201
+      && /^\/media\/.+\.mp4$/.test(vidUpload.json.url), JSON.stringify(vidUpload.json));
+
     /* archive / mute / block */
     const state = await api('POST', `/api/chats/${dmId}/state`, { token: aTok, body: { archived: true, muted: true } });
     check('archive+mute state', state.status === 200 && state.json.archived === true && state.json.muted === true);
@@ -312,6 +545,103 @@ async function main() {
     child.kill('SIGTERM');
     await sleep(300);
     if (!child.killed) child.kill('SIGKILL');
+  }
+
+  /* ---- Bera AI Groq brain (mock Groq via GROQ_BASE_URL) ---- */
+  {
+    let groqMode = 'ok';
+    const groqRequests = [];
+    const mock = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (d) => { raw += d; });
+      req.on('end', () => {
+        let body = null;
+        try { body = JSON.parse(raw); } catch { /* ignore */ }
+        groqRequests.push({ url: req.url, auth: req.headers.authorization, body });
+        if (groqMode !== 'ok') {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'mock failure' }));
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: 'Mock Groq answer: 4' } }],
+        }));
+      });
+    });
+    await new Promise((r) => mock.listen(0, '127.0.0.1', r));
+    const mockPort = mock.address().port;
+    const GROQ_PORT = PORT + 1;
+    const GBASE = `http://127.0.0.1:${GROQ_PORT}`;
+    const genv = {
+      ...process.env, PORT: String(GROQ_PORT), TOKEN_SECRET: 'test-secret',
+      GROQ_API_KEY: 'test-groq-key',
+      GROQ_BASE_URL: `http://127.0.0.1:${mockPort}/openai/v1`,
+    };
+    delete genv.DATABASE_URL;
+    delete genv.GROQ_MODEL;
+    delete genv.CASPER_API_URL;
+    delete genv.CASPER_API_KEY;
+    const gchild = spawn(process.execPath, ['server.js'], { cwd: __dirname, env: genv, stdio: ['ignore', 'pipe', 'pipe'] });
+    let glog = '';
+    gchild.stdout.on('data', (d) => { glog += d; });
+    gchild.stderr.on('data', (d) => { glog += d; });
+    try {
+      let gHealthy = false;
+      for (let i = 0; i < 50; i++) {
+        try {
+          const r = await apiAt(GBASE, 'GET', '/health');
+          if (r.status === 200 && r.json.ok) { gHealthy = true; break; }
+        } catch { /* not up yet */ }
+        await sleep(200);
+      }
+      check('groq-mode server healthy', gHealthy, glog);
+      const dave = await apiAt(GBASE, 'POST', '/api/register', {
+        body: { username: 'dave', password: 'davepass', phone: '254700000004', name: 'Dave D' },
+      });
+      const dTok = dave.json.token;
+      const dChats = await apiAt(GBASE, 'GET', '/api/chats', { token: dTok });
+      const dAiDm = dChats.json.chats.find((c) => c.type === 'dm' && c.peer && c.peer.username === 'beraai');
+      await apiAt(GBASE, 'POST', `/api/chats/${dAiDm.id}/messages`, {
+        token: dTok, body: { type: 'text', body: 'What is 2+2?' },
+      });
+      let groqAnswer = null;
+      for (let i = 0; i < 25 && !groqAnswer; i++) {
+        await sleep(200);
+        const msgs = await apiAt(GBASE, 'GET', `/api/chats/${dAiDm.id}/messages`, { token: dTok });
+        groqAnswer = msgs.json.messages.find((m) => m.body === 'Mock Groq answer: 4');
+      }
+      check('Bera AI answers via Groq when key set', !!groqAnswer, glog);
+      const greq = groqRequests[groqRequests.length - 1] || {};
+      check('Groq request: endpoint + bearer key + default model',
+        greq.url === '/openai/v1/chat/completions'
+        && greq.auth === 'Bearer test-groq-key'
+        && greq.body && greq.body.model === 'llama-3.3-70b-versatile',
+        JSON.stringify({ url: greq.url, model: greq.body && greq.body.model }));
+      check('Groq request: system prompt + history with user question',
+        !!(greq.body && Array.isArray(greq.body.messages)
+          && greq.body.messages[0].role === 'system'
+          && /Bera AI/.test(greq.body.messages[0].content)
+          && greq.body.messages.some((m) => m.role === 'user' && m.content === 'What is 2+2?')),
+        JSON.stringify(greq.body && greq.body.messages));
+      check('Groq key never logged', !glog.includes('test-groq-key'));
+
+      groqMode = 'fail';
+      await apiAt(GBASE, 'POST', `/api/chats/${dAiDm.id}/messages`, {
+        token: dTok, body: { type: 'text', body: 'Are you still there?' },
+      });
+      let fallback = null;
+      for (let i = 0; i < 25 && !fallback; i++) {
+        await sleep(200);
+        const msgs = await apiAt(GBASE, 'GET', `/api/chats/${dAiDm.id}/messages`, { token: dTok });
+        fallback = msgs.json.messages.find((m) => /isn't connected/.test(m.body || ''));
+      }
+      check('Groq failure falls back to canned reply', !!fallback);
+    } finally {
+      gchild.kill('SIGTERM');
+      await sleep(300);
+      if (!gchild.killed) gchild.kill('SIGKILL');
+      mock.close();
+    }
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);
