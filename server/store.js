@@ -83,7 +83,7 @@ class MemoryStore {
 
   /* users */
   async createUser(u) {
-    const user = { about: '', photoUrl: null, isSystem: false, lastSeenAt: null, links: [], statusText: '', ...u, id: u.id || uuid(), createdAt: u.createdAt || nowIso() };
+    const user = { about: '', photoUrl: null, isSystem: false, isBot: false, botOwnerId: null, botTokenHash: null, botWebhookUrl: null, botWebhookSecret: null, lastSeenAt: null, links: [], statusText: '', ...u, id: u.id || uuid(), createdAt: u.createdAt || nowIso() };
     user.privacy = normalizePrivacy(u.privacy);
     if (!Array.isArray(user.links)) user.links = [];
     if (typeof user.statusText !== 'string') user.statusText = '';
@@ -114,6 +114,30 @@ class MemoryStore {
     if (!u) return null;
     Object.assign(u, fields);
     return { ...u };
+  }
+  async getBotByTokenHash(hash) {
+    for (const u of this.users.values()) if (u.isBot && hash && u.botTokenHash === hash) return { ...u };
+    return null;
+  }
+  async listBots(ownerId) {
+    return [...this.users.values()].filter((u) => u.isBot && u.botOwnerId === ownerId).map((u) => ({ ...u }));
+  }
+  async removeMember(chatId, userId) {
+    const i = this.members.findIndex((x) => x.chatId === chatId && x.userId === userId);
+    if (i >= 0) this.members.splice(i, 1);
+    return i >= 0;
+  }
+  async setMemberRole(chatId, userId, role) {
+    const m = this.members.find((x) => x.chatId === chatId && x.userId === userId);
+    if (!m) return null;
+    m.role = role;
+    return { ...m };
+  }
+  async updateChat(id, fields) {
+    const c = this.chats.get(id);
+    if (!c) return null;
+    Object.assign(c, fields);
+    return { ...c };
   }
 
   /* chats + members */
@@ -676,6 +700,16 @@ CREATE TABLE IF NOT EXISTS berachat.lists (
 );
 CREATE INDEX IF NOT EXISTS berachat_lists_owner_idx
   ON berachat.lists (owner_id, created_at);
+-- Bot API: bots are users with a token instead of a password login.
+ALTER TABLE berachat.users ADD COLUMN IF NOT EXISTS is_bot BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE berachat.users ADD COLUMN IF NOT EXISTS bot_owner_id TEXT REFERENCES berachat.users(id) ON DELETE CASCADE;
+ALTER TABLE berachat.users ADD COLUMN IF NOT EXISTS bot_token_hash TEXT;
+ALTER TABLE berachat.users ADD COLUMN IF NOT EXISTS bot_webhook_url TEXT;
+ALTER TABLE berachat.users ADD COLUMN IF NOT EXISTS bot_webhook_secret TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS berachat_users_bot_token_idx
+  ON berachat.users (bot_token_hash) WHERE bot_token_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS berachat_users_bot_owner_idx
+  ON berachat.users (bot_owner_id) WHERE is_bot;
 `;
 
 const mapUser = (r) => r && ({
@@ -685,6 +719,9 @@ const mapUser = (r) => r && ({
   privacy: normalizePrivacy(r.privacy || {}),
   links: Array.isArray(r.links) ? r.links : [],
   statusText: r.status_text || '',
+  isBot: !!r.is_bot, botOwnerId: r.bot_owner_id || null,
+  botTokenHash: r.bot_token_hash || null, botWebhookUrl: r.bot_webhook_url || null,
+  botWebhookSecret: r.bot_webhook_secret || null,
 });
 const mapChat = (r) => r && ({
   id: r.id, type: r.type, name: r.name, description: r.description,
@@ -766,11 +803,13 @@ class PgStore {
   /* users */
   async createUser(u) {
     const { rows } = await this.q(
-      `INSERT INTO berachat.users (id, username, password_hash, phone, name, about, photo_url, is_system, privacy, links, status_text)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+      `INSERT INTO berachat.users (id, username, password_hash, phone, name, about, photo_url, is_system, privacy, links, status_text, is_bot, bot_owner_id, bot_token_hash, bot_webhook_url, bot_webhook_secret)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
       [u.id || uuid(), u.username, u.passwordHash, u.phone || null, u.name || null,
        u.about || '', u.photoUrl || null, !!u.isSystem, JSON.stringify(normalizePrivacy(u.privacy)),
-       JSON.stringify(Array.isArray(u.links) ? u.links : []), u.statusText || '']
+       JSON.stringify(Array.isArray(u.links) ? u.links : []), u.statusText || '',
+       !!u.isBot, u.botOwnerId || null, u.botTokenHash || null, u.botWebhookUrl || null,
+       u.botWebhookSecret || null]
     );
     return mapUser(rows[0]);
   }
@@ -803,7 +842,7 @@ class PgStore {
     return rows.map(mapUser);
   }
   async updateUser(id, fields) {
-    const cols = { name: 'name', about: 'about', photoUrl: 'photo_url', lastSeenAt: 'last_seen_at', privacy: 'privacy', links: 'links', statusText: 'status_text' };
+    const cols = { name: 'name', about: 'about', photoUrl: 'photo_url', lastSeenAt: 'last_seen_at', privacy: 'privacy', links: 'links', statusText: 'status_text', botTokenHash: 'bot_token_hash', botWebhookUrl: 'bot_webhook_url', botWebhookSecret: 'bot_webhook_secret' };
     const sets = [];
     const vals = [];
     for (const [k, col] of Object.entries(cols)) {
@@ -820,6 +859,40 @@ class PgStore {
       `UPDATE berachat.users SET ${sets.join(', ')} WHERE id=$${vals.length} RETURNING *`, vals
     );
     return mapUser(rows[0]) || null;
+  }
+
+  async getBotByTokenHash(hash) {
+    if (!hash) return null;
+    const { rows } = await this.q('SELECT * FROM berachat.users WHERE is_bot AND bot_token_hash=$1', [hash]);
+    return mapUser(rows[0]) || null;
+  }
+  async listBots(ownerId) {
+    const { rows } = await this.q(
+      'SELECT * FROM berachat.users WHERE is_bot AND bot_owner_id=$1 ORDER BY created_at', [ownerId]);
+    return rows.map(mapUser);
+  }
+  async removeMember(chatId, userId) {
+    const { rowCount } = await this.q(
+      'DELETE FROM berachat.chat_members WHERE chat_id=$1 AND user_id=$2', [chatId, userId]);
+    return rowCount > 0;
+  }
+  async setMemberRole(chatId, userId, role) {
+    const { rows } = await this.q(
+      'UPDATE berachat.chat_members SET role=$3 WHERE chat_id=$1 AND user_id=$2 RETURNING *',
+      [chatId, userId, role]);
+    return mapMember(rows[0]) || null;
+  }
+  async updateChat(id, fields) {
+    const cols = { name: 'name', description: 'description' };
+    const sets = []; const vals = [];
+    for (const [k, col] of Object.entries(cols)) {
+      if (fields[k] !== undefined) { vals.push(fields[k]); sets.push(`${col}=$${vals.length}`); }
+    }
+    if (!sets.length) return this.getChat(id);
+    vals.push(id);
+    const { rows } = await this.q(
+      `UPDATE berachat.chats SET ${sets.join(', ')} WHERE id=$${vals.length} RETURNING *`, vals);
+    return mapChat(rows[0]) || null;
   }
 
   /* chats + members */

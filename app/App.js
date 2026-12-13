@@ -67,7 +67,7 @@ function applyPrefs() {
   if (typeof makeStyles === 'function') s = makeStyles();
 }
 const DEVICE_NAME = Platform.OS === 'ios' ? 'iPhone' : Platform.OS === 'android' ? 'Android phone' : 'BeraChat device';
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-417bb0b41e6a14';
 const LEGACY_SERVERS = ['https://berachat-beratech.manus.space', 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b'];
 const REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
@@ -1832,6 +1832,7 @@ function YouTab({ ctx }) {
   const rows = [
     ['diamond-outline', 'Subscriptions', 'Free plan · Premium coming soon', 'subscriptions'],
     ['laptop-outline', 'Linked devices', 'Use BeraChat on other devices', 'linkedDevices'],
+    ['hardware-chip-outline', 'Bots', 'Create bots and manage bot tokens', 'bots'],
     ['key-outline', 'Account', 'Security, username, phone', 'account'],
     ['lock-closed-outline', 'Privacy', 'Last seen, profile photo, about', 'privacy'],
     ['list-outline', 'Lists', 'Favourites and your chat lists', 'lists'],
@@ -2724,6 +2725,148 @@ function SubscriptionsScreen({ ctx, pop }) {
         </Text>
       </View>
     </ScrollView>
+  );
+}
+
+
+/* ---------------- Settings: Bots (Bot API) ---------------- */
+function BotsScreen({ ctx, pop }) {
+  const { api } = ctx;
+  const [bots, setBots] = useState([]);
+  const [creating, setCreating] = useState(false);
+  const [name, setName] = useState('');
+  const [username, setUsername] = useState('');
+  const [about, setAbout] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [freshToken, setFreshToken] = useState(null); // {bot, token} shown once
+
+  const load = useCallback(async () => {
+    try { setBots((await api.get('/api/bots')).bots || []); }
+    catch (e) { Alert.alert('BeraChat', e.message); }
+  }, [api]);
+  useEffect(() => { load(); }, [load]);
+
+  async function createBot() {
+    const uname = username.trim().toLowerCase().replace(/^@/, '');
+    if (!name.trim() || !uname) { Alert.alert('BeraChat', 'Give your bot a name and a username.'); return; }
+    if (!uname.endsWith('bot')) { Alert.alert('BeraChat', 'Bot username must end with "bot", e.g. beraai_bot.'); return; }
+    setBusy(true);
+    try {
+      const data = await api.post('/api/bots', { username: uname, name: name.trim(), about: about.trim() });
+      setCreating(false); setName(''); setUsername(''); setAbout('');
+      setFreshToken({ bot: data.bot, token: data.token });
+      load();
+    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+  }
+
+  function botActions(bot) {
+    Alert.alert(bot.name || bot.username, `@${bot.username}${bot.hasToken ? '' : ' · token revoked'}`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'New token', onPress: () => Alert.alert('BeraChat',
+          'Create a new token? The old token stops working immediately.', [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'New token', onPress: async () => {
+                try {
+                  const data = await api.post(`/api/bots/${bot.id}/rotate-token`, {});
+                  setFreshToken({ bot: data.bot, token: data.token }); load();
+                } catch (e) { Alert.alert('BeraChat', e.message); }
+              },
+            },
+          ]),
+      },
+      {
+        text: 'Revoke token', style: 'destructive',
+        onPress: () => Alert.alert('BeraChat', 'Revoke this bot token? The bot goes offline until you create a new token.', [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Revoke', style: 'destructive', onPress: async () => {
+              try { await api.del(`/api/bots/${bot.id}`); load(); }
+              catch (e) { Alert.alert('BeraChat', e.message); }
+            },
+          },
+        ]),
+      },
+    ]);
+  }
+
+  return (
+    <View style={{ flex: 1 }}>
+      <ScreenHeader title="Bots" onBack={pop} />
+      <ScrollView contentContainerStyle={{ paddingBottom: 100 }}>
+        <Text style={[s.hint, { paddingHorizontal: 16, paddingVertical: 12 }]}>
+          Bots are BeraChat accounts for developers. Create one, copy its token, and connect
+          it with the BeraChat SDK or the Baileys-compat adapter — no QR pairing.
+          Anyone can find and message your bot by its username.
+        </Text>
+        <Pressable style={s.row} onPress={() => setCreating(true)}>
+          <View style={[s.roundBtn, { backgroundColor: C.accent }]}>
+            <Ionicons name="add" size={24} color="#0B141A" />
+          </View>
+          <View style={[s.rowBody, s.rowDivider]}>
+            <Text style={s.rowTitle}>Create bot</Text>
+            <Text style={s.rowPreview}>Get a token for the SDK / Baileys-compat</Text>
+          </View>
+        </Pressable>
+        <SectionLabel>Your bots</SectionLabel>
+        {bots.length ? bots.map((bot) => (
+          <Pressable key={String(bot.id)} style={s.row} onPress={() => botActions(bot)}>
+            <Avatar name={bot.name || bot.username} size={49} uri={api.abs(userAvatar(bot))} icon="hardware-chip" />
+            <View style={[s.rowBody, s.rowDivider]}>
+              <Text style={s.rowTitle} numberOfLines={1}>{bot.name || bot.username}</Text>
+              <Text style={s.rowPreview} numberOfLines={1}>
+                @{bot.username}{bot.online ? ' · online' : ''}{bot.hasToken ? '' : ' · token revoked'}
+              </Text>
+            </View>
+            <Ionicons name="chevron-forward" size={20} color={C.muted} />
+          </Pressable>
+        )) : <Text style={[s.hint, { paddingHorizontal: 16 }]}>No bots yet. Create your first bot above.</Text>}
+      </ScrollView>
+
+      <Modal visible={creating} transparent animationType="fade" onRequestClose={() => setCreating(false)}>
+        <Pressable style={s.modalBg} onPress={() => setCreating(false)}>
+          <Pressable style={[s.actionSheet, { padding: 18 }]}>
+            <Text style={[s.rowTitle, { marginBottom: 10 }]}>Create bot</Text>
+            <TextInput style={s.field} placeholder="Bot name, e.g. Bera AI" placeholderTextColor={C.muted}
+              value={name} onChangeText={setName} maxLength={80} autoFocus />
+            <TextInput style={[s.field, { marginTop: 10 }]} placeholder="Username, e.g. beraai_bot"
+              placeholderTextColor={C.muted} value={username} onChangeText={setUsername}
+              autoCapitalize="none" autoCorrect={false} maxLength={32} />
+            <TextInput style={[s.field, { marginTop: 10 }]} placeholder="About (optional)"
+              placeholderTextColor={C.muted} value={about} onChangeText={setAbout} maxLength={200} />
+            <Pressable style={[s.primaryBtn, { marginTop: 14 }]} onPress={createBot} disabled={busy}>
+              <Text style={s.primaryBtnText}>{busy ? 'Creating…' : 'Create bot'}</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      <Modal visible={!!freshToken} transparent animationType="fade" onRequestClose={() => setFreshToken(null)}>
+        <Pressable style={s.modalBg} onPress={() => setFreshToken(null)}>
+          <Pressable style={[s.actionSheet, { padding: 18 }]}>
+            <Text style={[s.rowTitle, { marginBottom: 6 }]}>Bot token — copy it now</Text>
+            <Text style={[s.hint, { marginBottom: 10 }]}>
+              This token for @{freshToken?.bot?.username} is shown once. Keep it secret —
+              anyone with it controls your bot. Put it in your bot env as BERACHAT_BOT_TOKEN.
+            </Text>
+            <Text selectable style={{ color: C.text, fontSize: 13, backgroundColor: C.raised, borderRadius: 10, padding: 12 }}>
+              {freshToken?.token}
+            </Text>
+            <Pressable style={[s.primaryBtn, { marginTop: 14 }]}
+              onPress={async () => {
+                await Clipboard.setStringAsync(String(freshToken?.token || ''));
+                Alert.alert('BeraChat', 'Bot token copied.');
+              }}>
+              <Text style={s.primaryBtnText}>Copy token</Text>
+            </Pressable>
+            <Pressable style={{ alignItems: 'center', paddingVertical: 12 }} onPress={() => setFreshToken(null)}>
+              <Text style={{ color: C.muted, fontSize: 15 }}>Done</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+    </View>
   );
 }
 
@@ -4720,6 +4863,8 @@ export default function App() {
           <SubscriptionsScreen ctx={ctx} pop={pop} />
         ) : top.name === 'linkedDevices' ? (
           <LinkedDevicesScreen ctx={ctx} pop={pop} />
+        ) : top.name === 'bots' ? (
+          <BotsScreen ctx={ctx} pop={pop} />
         ) : top.name === 'qr' ? (
           <QrScreen ctx={ctx} pop={pop} />
         ) : top.name === 'scanQr' ? (

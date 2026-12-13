@@ -73,7 +73,17 @@ function verifyToken(token) {
 }
 /** Resolve a token to a user, enforcing session revocation when sid present.
  *  Returns the user with .sessionId attached (null for legacy tokens). */
+const hashBotToken = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
+const isBotToken = (token) => typeof token === 'string' && token.startsWith('bcb_');
 async function userForToken(token) {
+  // Bot API: a bot token (bcb_...) resolves to the bot user, so bots can
+  // use the normal chats/groups/upload/WS surface as themselves.
+  if (isBotToken(token)) {
+    const bot = await store.getBotByTokenHash(hashBotToken(token));
+    if (!bot) return null;
+    bot.sessionId = null;
+    return bot;
+  }
   const parsed = parseToken(token);
   if (!parsed) return null;
   const user = await store.getUserById(parsed.userId);
@@ -182,6 +192,7 @@ function publicUser(u, viewerId = null) {
     avatarUrl: photoUrl,
     phone: u.phone || null,
     isSystem: !!u.isSystem,
+    isBot: !!u.isBot,
     online: hideLastSeen ? false : isOnline(u.id),
     lastSeenAt: hideLastSeen ? null : (u.lastSeenAt || null),
     links: normalizeLinks(u.links),
@@ -668,6 +679,7 @@ async function handleLogin(req, res) {
   if (!user && (body.phone || body.username)) {
     user = await store.getUserByPhone(normalizePhone(body.phone || body.username));
   }
+  if (user && user.isBot) throw new HttpError(403, 'Bots sign in with a bot token, not a password');
   if (!user || !verifyPassword(password, user.passwordHash)) {
     throw new HttpError(401, 'Invalid username/phone or password');
   }
@@ -806,6 +818,55 @@ async function serveMedia(req, res, filename) {
   return fs.createReadStream(filePath).pipe(res);
 }
 
+/* ---- Bot API helpers ---- */
+function newBotToken(botId) {
+  return `bcb_${botId}.${crypto.randomBytes(24).toString('hex')}`;
+}
+function publicBot(u, viewerId = null) {
+  return { ...publicUser(u, viewerId), isBot: true, ownerId: u.botOwnerId || null,
+    webhookUrl: u.botWebhookUrl || null, hasToken: !!u.botTokenHash };
+}
+function validWebhookUrl(raw) {
+  if (!raw) return null;
+  let u;
+  try { u = new URL(String(raw)); } catch { throw new HttpError(400, 'webhookUrl is not a valid URL'); }
+  const host = u.hostname.toLowerCase();
+  const allowLocal = process.env.BOT_WEBHOOK_ALLOW_LOCAL === '1';
+  const isPrivate = host === 'localhost' || host.endsWith('.local') ||
+    /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) || host === '::1' || host === '0.0.0.0';
+  if (isPrivate && !allowLocal) throw new HttpError(400, 'webhookUrl must be a public URL');
+  if (u.protocol !== 'https:' && !(allowLocal && u.protocol === 'http:')) {
+    throw new HttpError(400, 'webhookUrl must use https');
+  }
+  return u.toString();
+}
+/** Fire-and-forget webhook delivery to bot members of a chat. */
+async function dispatchBotWebhooks(chat, message, senderId) {
+  try {
+    const members = await store.getMembers(chat.id);
+    for (const m of members) {
+      if (m.userId === senderId) continue;
+      const bot = await store.getUserById(m.userId);
+      if (!bot || !bot.isBot || !bot.botWebhookUrl) continue;
+      const sender = await store.getUserById(senderId);
+      const payload = JSON.stringify({
+        event: 'message', botId: bot.id, chatId: chat.id, chatType: chat.type,
+        message, sender: sender ? publicUser(sender, bot.id) : null,
+      });
+      const headers = { 'Content-Type': 'application/json', 'X-BeraChat-Bot': bot.id };
+      if (bot.botWebhookSecret) {
+        headers['X-BeraChat-Signature'] = 'sha256=' +
+          crypto.createHmac('sha256', bot.botWebhookSecret).update(payload).digest('hex');
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+      fetch(bot.botWebhookUrl, { method: 'POST', headers, body: payload, signal: controller.signal })
+        .catch(() => {}).finally(() => clearTimeout(timer));
+    }
+  } catch { /* webhooks never break message delivery */ }
+}
+
 async function createAndBroadcastMessage(chat, sender, { type, body, mediaUrl, replyToId }) {
   const msg = await store.createMessage({
     chatId: chat.id, senderId: sender.id, type, body, mediaUrl, replyToId,
@@ -815,6 +876,7 @@ async function createAndBroadcastMessage(chat, sender, { type, body, mediaUrl, r
   const deliveredTo = await broadcastToChat(chat.id, {
     type: 'message:new', chatId: chat.id, message: serialized,
   });
+  dispatchBotWebhooks(chat, serialized, sender.id).catch(() => {});
   const [forSender] = await serializeMessages([msg], sender.id);
   // Delivered tick for the sender when another member is online.
   const othersDelivered = deliveredTo.filter((id) => id !== sender.id);
@@ -868,6 +930,171 @@ async function route(req, res) {
 
   // Everything below needs auth.
   const user = await requireUser(req);
+
+  /* ---- Bot API: manage my bots (human users only) ---- */
+  if (method === 'POST' && pathname === '/api/bots') {
+    if (user.isBot) throw new HttpError(403, 'Bots cannot create bots');
+    const body = await readJson(req);
+    const username = String(body.username || '').trim().toLowerCase();
+    const name = String(body.name || username).trim().slice(0, 80);
+    if (!/^[a-z0-9_]{3,32}$/.test(username)) throw new HttpError(400, 'Bot username must be 3-32 chars: letters, numbers, underscore');
+    if (!username.endsWith('bot')) throw new HttpError(400, 'Bot username must end with "bot" (e.g. beraai_bot)');
+    if (await store.getUserByUsername(username)) throw new HttpError(409, 'Username already taken');
+    const webhookUrl = body.webhookUrl ? validWebhookUrl(body.webhookUrl) : null;
+    const botId = uuid();
+    const token = newBotToken(botId);
+    const webhookSecret = crypto.randomBytes(24).toString('hex');
+    const bot = await store.createUser({
+      id: botId, username, name,
+      passwordHash: hashPassword(crypto.randomBytes(32).toString('hex')),
+      phone: null, about: String(body.about || '').slice(0, 500),
+      isBot: true, botOwnerId: user.id, botTokenHash: hashBotToken(token),
+      botWebhookUrl: webhookUrl, botWebhookSecret: webhookSecret,
+    });
+    // Token + webhook secret are shown exactly once, here.
+    return sendJson(res, 201, { bot: publicBot(bot, user.id), token, webhookSecret });
+  }
+  if (method === 'GET' && pathname === '/api/bots') {
+    if (user.isBot) throw new HttpError(403, 'Bots cannot list bots');
+    const bots = await store.listBots(user.id);
+    return sendJson(res, 200, { bots: bots.map((b) => publicBot(b, user.id)) });
+  }
+  if (seg[0] === 'api' && seg[1] === 'bots' && seg[2]) {
+    if (user.isBot) throw new HttpError(403, 'Bots cannot manage bots');
+    const bot = await store.getUserById(seg[2]);
+    if (!bot || !bot.isBot || bot.botOwnerId !== user.id) throw new HttpError(404, 'Bot not found');
+    if (method === 'PATCH' && !seg[3]) {
+      const body = await readJson(req);
+      const fields = {};
+      if (body.name !== undefined) fields.name = String(body.name).trim().slice(0, 80) || bot.name;
+      if (body.about !== undefined) fields.about = String(body.about).slice(0, 500);
+      if (body.photoUrl !== undefined) fields.photoUrl = body.photoUrl ? String(body.photoUrl) : null;
+      if (body.webhookUrl !== undefined) fields.botWebhookUrl = body.webhookUrl ? validWebhookUrl(body.webhookUrl) : null;
+      const updated = await store.updateUser(bot.id, fields);
+      return sendJson(res, 200, { bot: publicBot(updated, user.id) });
+    }
+    if (method === 'POST' && seg[3] === 'rotate-token') {
+      const token = newBotToken(bot.id);
+      const webhookSecret = crypto.randomBytes(24).toString('hex');
+      await store.updateUser(bot.id, { botTokenHash: hashBotToken(token), botWebhookSecret: webhookSecret });
+      return sendJson(res, 200, { bot: publicBot(await store.getUserById(bot.id), user.id), token, webhookSecret });
+    }
+    if (method === 'DELETE' && !seg[3]) {
+      await store.updateUser(bot.id, { botTokenHash: null, botWebhookUrl: null });
+      return sendJson(res, 200, { ok: true, botId: bot.id, revoked: true });
+    }
+  }
+
+  /* ---- Bot API: bot-token endpoints ---- */
+  if (seg[0] === 'api' && seg[1] === 'bot') {
+    if (!user.isBot) throw new HttpError(403, 'Bot token required (Authorization: Bearer bcb_...)');
+    if (method === 'GET' && pathname === '/api/bot/me') {
+      return sendJson(res, 200, { bot: publicBot(user, user.id) });
+    }
+    if (method === 'POST' && pathname === '/api/bot/send') {
+      const body = await readJson(req);
+      let chat = null;
+      if (body.chatId) {
+        ({ chat } = await requireMember(body.chatId, user.id));
+      } else {
+        let other = null;
+        if (body.userId) other = await store.getUserById(body.userId);
+        else if (body.username) other = await store.getUserByUsername(String(body.username).trim().toLowerCase().replace(/^@/, ''));
+        else if (body.phone) other = await store.getUserByPhone(normalizePhone(body.phone));
+        if (!other) throw new HttpError(404, 'Recipient not found (give chatId, userId, username or phone)');
+        if (other.id === user.id) throw new HttpError(400, 'Cannot message yourself');
+        if (await store.isBlockedEither(user.id, other.id)) throw new HttpError(403, 'Blocked');
+        chat = await ensureDm(user.id, other.id);
+      }
+      const type = ['text', 'image', 'audio', 'video'].includes(body.type) ? body.type : 'text';
+      const text = body.text != null ? String(body.text) : (body.body != null ? String(body.body) : null);
+      const mediaUrl = body.mediaUrl ? String(body.mediaUrl) : null;
+      if (type === 'text' && !text) throw new HttpError(400, 'text is required');
+      if (type !== 'text' && !mediaUrl) throw new HttpError(400, 'mediaUrl is required for media messages');
+      let replyToId = null;
+      if (body.replyToId) {
+        const original = await store.getMessage(body.replyToId);
+        if (original && original.chatId === chat.id) replyToId = original.id;
+      }
+      const message = await createAndBroadcastMessage(chat, user, { type, body: text, mediaUrl, replyToId });
+      return sendJson(res, 201, { message, chatId: chat.id });
+    }
+    if (method === 'GET' && pathname === '/api/bot/chats') {
+      const memberships = await store.getMemberships(user.id);
+      const chats = [];
+      for (const m of memberships) {
+        const chat = await store.getChat(m.chatId);
+        if (chat) chats.push(await serializeChat(chat, user.id, { light: true }));
+      }
+      return sendJson(res, 200, { chats });
+    }
+    if (method === 'POST' && pathname === '/api/bot/groups') {
+      const body = await readJson(req);
+      const name = String(body.name || body.subject || '').trim();
+      if (!name) throw new HttpError(400, 'Group name is required');
+      const chat = await store.createChat({ type: 'group', name, description: body.description || null, ownerId: user.id });
+      await store.addMember(chat.id, user.id, 'owner');
+      for (const id of Array.isArray(body.memberIds) ? [...new Set(body.memberIds)] : []) {
+        if (id !== user.id && await store.getUserById(id)) await store.addMember(chat.id, id, 'member');
+      }
+      return sendJson(res, 201, { chat: await serializeChat(chat, user.id) });
+    }
+    if (seg[2] === 'groups' && seg[3]) {
+      const chatId = seg[3];
+      const { chat, member } = await requireMember(chatId, user.id);
+      if (method === 'GET' && !seg[4]) {
+        return sendJson(res, 200, { chat: await serializeChat(chat, user.id) });
+      }
+      if (method === 'PATCH' && !seg[4]) {
+        if (!['owner', 'admin'].includes(member.role)) throw new HttpError(403, 'Group admin only');
+        const body = await readJson(req);
+        const fields = {};
+        if (body.name !== undefined || body.subject !== undefined) fields.name = String(body.name || body.subject).trim().slice(0, 100);
+        if (body.description !== undefined) fields.description = body.description ? String(body.description).slice(0, 500) : null;
+        const updated = await store.updateChat(chatId, fields);
+        await broadcastToChat(chatId, { type: 'group:update', chatId, chat: await serializeChat(updated, user.id) });
+        return sendJson(res, 200, { chat: await serializeChat(updated, user.id) });
+      }
+      if (method === 'POST' && seg[4] === 'participants') {
+        if (!['owner', 'admin'].includes(member.role)) throw new HttpError(403, 'Group admin only');
+        const body = await readJson(req);
+        const action = String(body.action || 'add');
+        const ids = Array.isArray(body.userIds) ? [...new Set(body.userIds)] : [];
+        const results = [];
+        for (const id of ids) {
+          if (!(await store.getUserById(id))) { results.push({ userId: id, status: 'not_found' }); continue; }
+          if (action === 'add') { await store.addMember(chatId, id, 'member'); results.push({ userId: id, status: 'added' }); }
+          else if (action === 'remove') { await store.removeMember(chatId, id); results.push({ userId: id, status: 'removed' }); }
+          else if (action === 'promote') { await store.setMemberRole(chatId, id, 'admin'); results.push({ userId: id, status: 'promoted' }); }
+          else if (action === 'demote') { await store.setMemberRole(chatId, id, 'member'); results.push({ userId: id, status: 'demoted' }); }
+          else throw new HttpError(400, 'action must be add, remove, promote or demote');
+        }
+        await broadcastToChat(chatId, { type: 'group:participants', chatId, action, userIds: ids });
+        return sendJson(res, 200, { ok: true, results, chat: await serializeChat(chat, user.id) });
+      }
+      if (method === 'POST' && seg[4] === 'leave') {
+        await store.removeMember(chatId, user.id);
+        return sendJson(res, 200, { ok: true, chatId });
+      }
+    }
+    if (method === 'POST' && pathname === '/api/bot/typing') {
+      const body = await readJson(req);
+      if (!body.chatId) throw new HttpError(400, 'chatId is required');
+      await requireMember(body.chatId, user.id);
+      await broadcastToChat(body.chatId, { type: 'typing', chatId: body.chatId, userId: user.id, typing: body.typing !== false }, user.id);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && pathname === '/api/bot/read') {
+      const body = await readJson(req);
+      if (!body.chatId) throw new HttpError(400, 'chatId is required');
+      await requireMember(body.chatId, user.id);
+      const readAt = nowIso();
+      await store.setMemberState(body.chatId, user.id, { lastReadAt: readAt });
+      await broadcastToChat(body.chatId, { type: 'message:read', chatId: body.chatId, userId: user.id, readAt }, user.id);
+      return sendJson(res, 200, { ok: true, readAt });
+    }
+    throw new HttpError(404, 'Unknown bot endpoint');
+  }
 
   if (method === 'GET' && pathname === '/api/me') {
     return sendJson(res, 200, { user: publicUser(user, user.id) });
