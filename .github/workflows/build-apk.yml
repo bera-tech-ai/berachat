@@ -27,14 +27,21 @@ jobs:
         run: pnpm install --no-frozen-lockfile
       - name: Generate Android project
         run: npx expo prebuild --platform android --no-install --clean
-      - name: Enable R8 minify + resource shrink (smaller, faster APK)
+      - name: Enable R8 minify (resource shrink OFF - suspect in v1.4.0 invalid-package reports)
         working-directory: app/android
         run: |
-          printf '\nandroid.enableMinifyInReleaseBuilds=true\nandroid.enableShrinkResourcesInReleaseBuilds=true\nandroid.enablePngCrunchInReleaseBuilds=true\nhermesEnabled=true\n' >> gradle.properties
+          printf '\nandroid.enableMinifyInReleaseBuilds=true\nandroid.enableShrinkResourcesInReleaseBuilds=false\nandroid.enablePngCrunchInReleaseBuilds=false\nhermesEnabled=true\n' >> gradle.properties
           tail -6 gradle.properties
-      - name: Build arm64 release APK
+      - name: Build universal release APK (arm64 + 32-bit ARM, installs on any phone)
         working-directory: app/android
-        run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a
+        run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a
+      - name: Verify APK (signature, zipalign, badging) - fail build if invalid
+        run: |
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          $BT/apksigner verify --verbose --print-certs $APK
+          $BT/zipalign -c 4 $APK && echo "zipalign OK"
+          $BT/aapt2 dump badging $APK | grep -E "package:|native-code|sdkVersion|targetSdk"
       - name: Stage APKs
         run: |
           cp android/app/build/outputs/apk/release/app-release.apk app-release.apk

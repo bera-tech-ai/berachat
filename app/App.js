@@ -23,6 +23,7 @@ import { useVideoPlayer, VideoView } from 'expo-video';
 import { AudioModule, RecordingPresets, setAudioModeAsync, useAudioPlayer, useAudioRecorder } from 'expo-audio';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import QRCode from 'react-native-qrcode-svg';
+import Svg, { Circle, Defs, LinearGradient as SvgGradient, Stop } from 'react-native-svg';
 import { Image as ExpoImage } from 'expo-image';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 
@@ -69,7 +70,7 @@ function applyPrefs() {
   if (typeof makeStyles === 'function') s = makeStyles();
 }
 const DEVICE_NAME = Platform.OS === 'ios' ? 'iPhone' : Platform.OS === 'android' ? 'Android phone' : 'BeraChat device';
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.4.1';
 const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-417bb0b41e6a14';
 const LEGACY_SERVERS = ['https://berachat-beratech.manus.space', 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b'];
 const REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
@@ -234,6 +235,30 @@ const Avatar = React.memo(function Avatar({ name, size = 49, uri, icon }) {
     </View>
   );
 });
+
+/* Bera AI presence, Meta AI style: gradient ring (blue->purple->pink->
+   orange) around a dark centre with a sparkle. */
+const isBeraAiUser = (u) => !!u && (u.username === 'beraai' || u.name === 'Bera AI');
+const isBeraAiChat = (chat, me) => chat?.type === 'dm' && isBeraAiUser(chatPeer(chat, me));
+function BeraAiAvatar({ size = 49 }) {
+  const r = size / 2;
+  return (
+    <View style={{ width: size, height: size, alignItems: 'center', justifyContent: 'center' }}>
+      <Svg width={size} height={size} style={{ position: 'absolute' }}>
+        <Defs>
+          <SvgGradient id="beraAiRing" x1="0" y1="0" x2="1" y2="1">
+            <Stop offset="0" stopColor="#2E7CF6" />
+            <Stop offset="0.45" stopColor="#8B5CF6" />
+            <Stop offset="0.75" stopColor="#EC4899" />
+            <Stop offset="1" stopColor="#F59E0B" />
+          </SvgGradient>
+        </Defs>
+        <Circle cx={r} cy={r} r={r - 1.6} fill="#13181C" stroke="url(#beraAiRing)" strokeWidth={3} />
+      </Svg>
+      <MaterialCommunityIcons name="creation" size={size * 0.46} color="#E9EDEF" />
+    </View>
+  );
+}
 
 /* Segmented status ring: green = unviewed, grey = viewed. Gaps are punched
    with background-coloured dots at each segment boundary. */
@@ -480,13 +505,18 @@ const ChatRow = React.memo(function ChatRow({ chat, ctx, onPress, onLongPress })
   return (
     <Pressable style={s.row} onPress={onPress} onLongPress={onLongPress} delayLongPress={350}
       android_ripple={{ color: 'rgba(233,237,239,0.06)' }}>
-      <Avatar
-        name={title} size={49} uri={api.abs(chatAvatar(chat, me))}
-        icon={chat.type === 'saved' ? 'bookmark' : chat.type === 'channel' ? 'megaphone' : chat.type === 'group' ? 'people' : undefined}
-      />
+      {isBeraAiChat(chat, me) ? <BeraAiAvatar size={49} /> : (
+        <Avatar
+          name={title} size={49} uri={api.abs(chatAvatar(chat, me))}
+          icon={chat.type === 'saved' ? 'bookmark' : chat.type === 'channel' ? 'megaphone' : chat.type === 'group' ? 'people' : undefined}
+        />
+      )}
       <View style={[s.rowBody, s.rowDivider]}>
         <View style={s.rowTop}>
-          <Text style={s.rowTitle} numberOfLines={1}>{title}</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 1 }}>
+            <Text style={s.rowTitle} numberOfLines={1}>{title}</Text>
+            {isBeraAiChat(chat, me) && <MaterialCommunityIcons name="check-decagram" size={16} color={C.bright} />}
+          </View>
           <Text style={[s.rowTime, unread > 0 && { color: C.bright, fontWeight: '600' }]}>
             {fmtTime(last?.createdAt || chat.updatedAt || chat.createdAt)}
           </Text>
@@ -547,13 +577,13 @@ function ChatsTab({ ctx }) {
   async function openBeraAI() {
     const existing = chats.find((c) => {
       const p = chatPeer(c, me);
-      return c.type === 'dm' && /bera/i.test(`${p?.username || ''} ${p?.name || ''}`);
+      return isBeraAiChat(c, me);
     });
     if (existing) { openChat(existing); return; }
     try {
       const found = asArray(await api.get('/api/users/search?q=bera'), ['users', 'results'])
         .filter((u) => uid(u) !== me.id);
-      const ai = found.find((u) => /bera/i.test(`${u.username || ''} ${u.name || ''}`)) || found[0];
+      const ai = found.find(isBeraAiUser);
       if (ai) {
         const data = await api.post('/api/chats', { userId: uid(ai) });
         openChat(data.chat || data);
@@ -601,7 +631,7 @@ function ChatsTab({ ctx }) {
       <View style={{ paddingHorizontal: 12 }}>
         <View style={s.searchPill}>
           <Pressable onPress={openBeraAI} hitSlop={8}>
-            <MaterialCommunityIcons name="creation" size={20} color={C.accent} />
+            <MaterialCommunityIcons name="creation" size={20} color="#8B5CF6" />
           </Pressable>
           <TextInput
             ref={searchRef}
@@ -631,10 +661,26 @@ function ChatsTab({ ctx }) {
       <FlatList windowSize={7} initialNumToRender={12} maxToRenderPerBatch={10} removeClippedSubviews
         data={list}
         keyExtractor={(c) => String(c.id)}
-        getItemLayout={(_, index) => ({ length: 72, offset: 72 * index, index })}
         refreshing={refreshing}
         onRefresh={refreshChats}
-        ListHeaderComponent={!q && archived.length ? (
+        ListHeaderComponent={!q && (archived.length || !chats.some((c) => isBeraAiChat(c, me))) ? (
+          <View>
+            {!chats.some((c) => isBeraAiChat(c, me)) && filter === 'all' && (
+              <Pressable style={s.row} onPress={openBeraAI}
+                android_ripple={{ color: 'rgba(233,237,239,0.06)' }}>
+                <BeraAiAvatar size={49} />
+                <View style={[s.rowBody, s.rowDivider]}>
+                  <View style={s.rowTop}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                      <Text style={s.rowTitle}>Bera AI</Text>
+                      <MaterialCommunityIcons name="check-decagram" size={16} color={C.bright} />
+                    </View>
+                  </View>
+                  <Text style={s.rowPreview} numberOfLines={1}>Ask me anything</Text>
+                </View>
+              </Pressable>
+            )}
+            {archived.length ? (
           <Pressable style={s.row} onPress={() => push({ name: 'archived' })}
             android_ripple={{ color: 'rgba(233,237,239,0.06)' }}>
             <View style={{ width: 49, alignItems: 'center' }}>
@@ -647,6 +693,8 @@ function ChatsTab({ ctx }) {
               </View>
             </View>
           </Pressable>
+            ) : null}
+          </View>
         ) : null}
         renderItem={({ item }) => (
           <ChatRow chat={item} ctx={ctx} onPress={() => openChat(item)} onLongPress={() => setRowMenu(item)} />
@@ -680,6 +728,15 @@ function ChatsTab({ ctx }) {
         )}
         contentContainerStyle={{ paddingBottom: 96 }}
       />
+      <Pressable onPress={openBeraAI} accessibilityLabel="Ask Bera AI"
+        style={{
+          position: 'absolute', right: 22, bottom: 92, width: 44, height: 44, borderRadius: 22,
+          backgroundColor: C.surface, alignItems: 'center', justifyContent: 'center', elevation: 5,
+          shadowColor: '#000', shadowOpacity: 0.35, shadowRadius: 6, shadowOffset: { width: 0, height: 3 },
+        }}
+        android_ripple={{ color: 'rgba(139,92,246,0.25)', borderless: true, radius: 22 }}>
+        <BeraAiAvatar size={40} />
+      </Pressable>
       <Fab icon="chatbubble" onPress={() => push({ name: 'newChat' })} />
       <MenuModal visible={menu} onClose={() => setMenu(false)} items={[
         { label: 'New group', onPress: () => push({ name: 'newGroup' }) },
@@ -3674,7 +3731,9 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
     const u = memberUser(m);
     return uid(u) === me.id ? 'You' : (u.name || u.username || '').split(' ')[0];
   }).filter(Boolean);
-  const subtitle = typing.length ? 'typing…'
+  const isAi = isBeraAiChat(chat, me);
+  const subtitle = isAi ? (typing.length ? 'typing…' : 'AI assistant · always here')
+    : typing.length ? 'typing…'
     : isChannel ? `${chat.memberCount ?? chat.members?.length ?? ''} followers`.trim()
     : isGroup ? memberNames.join(', ')
     : chat.type === 'saved' ? 'Message yourself'
@@ -3980,13 +4039,13 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
     <View style={{ flex: 1, paddingBottom: emojiOpen ? 0 : kbHeight }}>
       <ScreenHeader
         title={chatTitle(chat, me)} subtitle={subtitle} onBack={pop}
-        avatar={<Avatar name={chatTitle(chat, me)} size={40} uri={api.abs(chatAvatar(chat, me))}
+        avatar={isAi ? <BeraAiAvatar size={40} /> : <Avatar name={chatTitle(chat, me)} size={40} uri={api.abs(chatAvatar(chat, me))}
           icon={chat.type === 'saved' ? 'bookmark' : isChannel ? 'megaphone' : isGroup ? 'people' : undefined} />}
         onTitlePress={() => push({ name: 'info', chat })}
         right={(
           <View style={{ flexDirection: 'row' }}>
-            {!isChannel && chat.type !== 'saved' && <IconBtn name="videocam-outline" onPress={() => callSoon('Video')} />}
-            {!isChannel && chat.type !== 'saved' && <IconBtn name="call-outline" onPress={() => callSoon('Voice')} />}
+            {!isChannel && !isAi && chat.type !== 'saved' && <IconBtn name="videocam-outline" onPress={() => callSoon('Video')} />}
+            {!isChannel && !isAi && chat.type !== 'saved' && <IconBtn name="call-outline" onPress={() => callSoon('Voice')} />}
             <IconBtn name="ellipsis-vertical" onPress={() => setMenuOpen(true)} />
           </View>
         )}
