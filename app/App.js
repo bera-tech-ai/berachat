@@ -75,7 +75,7 @@ function applyPrefs() {
 Text.defaultProps = { ...(Text.defaultProps || {}), maxFontSizeMultiplier: 1.15 };
 TextInput.defaultProps = { ...(TextInput.defaultProps || {}), maxFontSizeMultiplier: 1.15 };
 const DEVICE_NAME = Platform.OS === 'ios' ? 'iPhone' : Platform.OS === 'android' ? 'Android phone' : 'BeraChat device';
-const APP_VERSION = '1.5.1';
+const APP_VERSION = '1.5.2';
 const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-3505dbe3f081e4';
 const LEGACY_SERVERS = ['https://berachat-beratech.manus.space', 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b', 'https://berahost-fbeiqtj7.manus.space/web/site-417bb0b41e6a14'];
 const REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
@@ -174,7 +174,7 @@ function makeApi(server, token) {
       try {
         res = await fetch(base + path, {
           method, signal: controller.signal,
-          headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          headers: { 'Content-Type': 'application/json', 'Accept-Encoding': 'identity', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
           body: body === undefined ? undefined : JSON.stringify(body),
         });
       } finally { clearTimeout(timer); }
@@ -229,7 +229,7 @@ function makeApi(server, token) {
         try {
           res = await fetch(base + '/api/upload' + (finalExt ? `?ext=${encodeURIComponent(finalExt)}` : ''), {
             method: 'POST', signal: controller.signal,
-            headers: { 'Content-Type': finalMime, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+            headers: { 'Content-Type': finalMime, 'Accept-Encoding': 'identity', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
             body: blob,
           });
         } finally { clearTimeout(timer); }

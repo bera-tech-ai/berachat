@@ -28,5 +28,5 @@
     "ios": "expo start --ios",
     "start": "expo start"
   },
-  "version": "1.5.1"
+  "version": "1.5.2"
 }
