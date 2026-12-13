@@ -75,7 +75,7 @@ function applyPrefs() {
 Text.defaultProps = { ...(Text.defaultProps || {}), maxFontSizeMultiplier: 1.15 };
 TextInput.defaultProps = { ...(TextInput.defaultProps || {}), maxFontSizeMultiplier: 1.15 };
 const DEVICE_NAME = Platform.OS === 'ios' ? 'iPhone' : Platform.OS === 'android' ? 'Android phone' : 'BeraChat device';
-const APP_VERSION = '1.5.2';
+const APP_VERSION = '1.5.4';
 const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-3505dbe3f081e4';
 const LEGACY_SERVERS = ['https://berachat-beratech.manus.space', 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b', 'https://berahost-fbeiqtj7.manus.space/web/site-417bb0b41e6a14'];
 const REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
@@ -908,11 +908,12 @@ function normalizeStatus(data, me, viewedIds) {
   let mine = [];
   let groups = [];
   const isGroup = (x) => x && (Array.isArray(x.statuses) || Array.isArray(x.items));
-  const toGroup = (user, items) => ({
+  const toGroup = (user, items, extra = {}) => ({
     user,
     items: items.slice().sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)),
     latest: items.reduce((mx, i) => (new Date(i.createdAt) > new Date(mx?.createdAt || 0) ? i : mx), null),
-    viewed: items.every((i) => i.viewed || i.seen || viewedIds.includes(String(i.id))),
+    viewed: items.every((i) => i.viewed || i.seen || i.viewedByMe || viewedIds.includes(String(i.id))),
+    muted: !!extra.muted,
   });
   const flat = (arr) => {
     const byUser = {};
@@ -931,7 +932,7 @@ function normalizeStatus(data, me, viewedIds) {
     if (Array.isArray(data.myStatus)) mine = data.myStatus;
     const recent = data.recent || data.updates || data.statuses || data.groups || [];
     if (recent.length && isGroup(recent[0])) {
-      groups = recent.map((g) => toGroup(g.user || g.author || g, g.statuses || g.items || []));
+      groups = recent.map((g) => toGroup(g.user || g.author || g, g.statuses || g.items || [], g));
     } else if (recent.length) groups = flat(recent);
     if (Array.isArray(data.viewed)) {
       groups = groups.concat(data.viewed.map((g) => isGroup(g)
@@ -939,6 +940,10 @@ function normalizeStatus(data, me, viewedIds) {
         : toGroup(g.user || { id: g.userId, name: g.name }, [g])));
     }
   }
+  // Server returns own status as a group too — split it into `mine`.
+  const own = groups.filter((g) => String(uid(g.user)) === String(me?.id));
+  if (own.length && !mine.length) mine = own.flatMap((g) => g.items);
+  groups = groups.filter((g) => String(uid(g.user)) !== String(me?.id));
   mine = mine.slice().sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
   groups.sort((a, b) => new Date(b.latest?.createdAt || 0) - new Date(a.latest?.createdAt || 0));
   return { mine, groups };
@@ -963,8 +968,10 @@ function StatusViewer({ ctx, group, isMine, onClose }) {
   const [progress, setProgress] = useState(0);
   const [reply, setReply] = useState('');
   const [viewers, setViewers] = useState(null);
+  const [viewerExtra, setViewerExtra] = useState(null);
+  const [myReaction, setMyReaction] = useState(null);
   const item = items[idx];
-  const DURATION = item?.type === 'video' ? 15000 : 5000;
+  const DURATION = item?.type === 'video' ? 30000 : item?.type === 'voice' ? 30000 : 5000;
 
   useEffect(() => { setProgress(0); }, [idx]);
   useEffect(() => {
@@ -988,7 +995,7 @@ function StatusViewer({ ctx, group, isMine, onClose }) {
 
   if (!item) return null;
   const user = isMine ? me : group.user;
-  const bg = item.bgColor || item.backgroundColor || item.color || '#1F2C34';
+  const bg = item.bg || item.bgColor || item.backgroundColor || item.color || '#1F2C34';
 
   async function sendReply(text) {
     const body = (text ?? reply).trim();
@@ -1001,9 +1008,24 @@ function StatusViewer({ ctx, group, isMine, onClose }) {
     try {
       const data = await api.get(`/api/status/${item.id}/viewers`);
       setViewers(asArray(data, ['viewers', 'users']));
+      setViewerExtra(data);
     } catch {
       setViewers([]);
+      setViewerExtra(null);
     }
+  }
+  async function react(emoji) {
+    const next = myReaction === emoji ? '' : emoji;
+    setMyReaction(next || null);
+    try { await api.post(`/api/status/${item.id}/react`, { emoji: next }); }
+    catch (e) { if (!isNetworkError(e)) alertError(e); }
+  }
+  async function reshare() {
+    try {
+      await api.post(`/api/status/${item.id}/reshare`, {});
+      ctx.refreshStatus();
+      Alert.alert('BeraChat', 'Shared to your status.');
+    } catch (e) { alertError(e); }
   }
 
   return (
@@ -1014,6 +1036,15 @@ function StatusViewer({ ctx, group, isMine, onClose }) {
             <CachedImage source={{ uri: api.abs(item.mediaUrl) }} style={{ flex: 1, width: '100%' }} resizeMode="contain" />
           ) : item.type === 'video' && item.mediaUrl ? (
             <StatusVideo key={item.id} uri={api.abs(item.mediaUrl)} paused={paused} />
+          ) : item.type === 'voice' && item.mediaUrl ? (
+            <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 32, backgroundColor: item.bg || '#1F2C34' }}>
+              <Ionicons name="mic" size={56} color="#fff" />
+              <View style={{ marginTop: 20, backgroundColor: 'rgba(255,255,255,0.14)', borderRadius: 18, paddingHorizontal: 14, paddingVertical: 8 }}>
+                <VoiceNote uri={api.abs(item.mediaUrl)} mine={false}
+                  name={user?.name || user?.username} avatarUri={api.abs(userAvatar(user))} />
+              </View>
+              {!!item.text && <Text style={{ color: '#fff', fontSize: 17, textAlign: 'center', marginTop: 16 }}>{item.text}</Text>}
+            </View>
           ) : (
             <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 32 }}>
               <Text style={{ color: '#fff', fontSize: 28, lineHeight: 36, textAlign: 'center', fontWeight: '500' }}>
@@ -1021,8 +1052,28 @@ function StatusViewer({ ctx, group, isMine, onClose }) {
               </Text>
             </View>
           )}
-          {!!(item.caption && item.type !== 'text') && (
-            <Text style={{ color: '#fff', fontSize: 16, textAlign: 'center', padding: 12 }}>{item.caption}</Text>
+          {!!((item.caption || item.text) && item.type !== 'text' && item.type !== 'voice') && (
+            <Text style={{ color: '#fff', fontSize: 16, textAlign: 'center', padding: 12 }}>{item.caption || item.text}</Text>
+          )}
+          {!!item.musicTitle && (
+            <View style={{ position: 'absolute', top: 110, alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: 'rgba(0,0,0,0.55)', borderRadius: 14, paddingHorizontal: 14, paddingVertical: 9 }}>
+              <Ionicons name="musical-notes" size={20} color="#fff" />
+              <View>
+                <Text style={{ color: '#fff', fontSize: 15, fontWeight: '600' }}>{item.musicTitle}</Text>
+                {!!item.musicArtist && <Text style={{ color: 'rgba(255,255,255,0.75)', fontSize: 13 }}>{item.musicArtist}</Text>}
+              </View>
+            </View>
+          )}
+          {!!item.question && (
+            <View style={{ position: 'absolute', bottom: 130, alignSelf: 'center', backgroundColor: '#fff', borderRadius: 16, paddingHorizontal: 18, paddingVertical: 12, maxWidth: '84%' }}>
+              <Text style={{ color: '#111B21', fontSize: 16, fontWeight: '600', textAlign: 'center' }}>❓ {item.question}</Text>
+              {!isMine && <Text style={{ color: '#667781', fontSize: 13, textAlign: 'center', marginTop: 3 }}>Reply below to answer</Text>}
+            </View>
+          )}
+          {!!item.mentionedMe && (
+            <View style={{ position: 'absolute', top: 110, right: 12, backgroundColor: C.bright, borderRadius: 12, paddingHorizontal: 10, paddingVertical: 5 }}>
+              <Text style={{ color: '#0B141A', fontSize: 12.5, fontWeight: '700' }}>@ Mentioned you</Text>
+            </View>
           )}
           {/* tap zones: left = previous, right = next, hold = pause */}
           <Pressable style={{ position: 'absolute', left: 0, top: 90, bottom: 90, width: '32%' }}
@@ -1058,8 +1109,19 @@ function StatusViewer({ ctx, group, isMine, onClose }) {
             </View>
             <IconBtn name="ellipsis-vertical" color="#fff" onPress={() => {
               if (isMine) {
-                Alert.alert('My status', 'Delete this status update?', [
+                Alert.alert('My status', 'Choose an action', [
                   { text: 'Cancel', style: 'cancel' },
+                  {
+                    text: 'Edit caption', onPress: () => {
+                      Alert.prompt ? Alert.prompt('Edit caption', '', async (v) => {
+                        try {
+                          await api.patch(`/api/status/${item.id}`, { text: v || '' });
+                          ctx.refreshStatus(); onClose();
+                        } catch (e) { alertError(e); }
+                      }, 'plain-text', item.text || '')
+                        : Alert.alert('BeraChat', 'Caption editing is not available on this device.');
+                    },
+                  },
                   {
                     text: 'Delete', style: 'destructive',
                     onPress: async () => {
@@ -1069,7 +1131,19 @@ function StatusViewer({ ctx, group, isMine, onClose }) {
                   },
                 ]);
               } else {
-                Alert.alert(user?.name || 'Status', `Posted ${fmtTime(item.createdAt)} at ${fmtClock(item.createdAt)}.`);
+                Alert.alert(user?.name || 'Status', `Posted ${fmtTime(item.createdAt)} at ${fmtClock(item.createdAt)}.`, [
+                  { text: 'Cancel', style: 'cancel' },
+                  ...((item.allowReshare || item.mentionedMe)
+                    ? [{ text: 'Share to my status', onPress: reshare }] : []),
+                  {
+                    text: `Mute ${user?.name || 'status'}`, onPress: async () => {
+                      try {
+                        await api.post('/api/status/mute', { userId: uid(user), muted: true });
+                        ctx.refreshStatus(); onClose();
+                      } catch (e) { alertError(e); }
+                    },
+                  },
+                ]);
               }
             }} />
           </View>
@@ -1085,9 +1159,24 @@ function StatusViewer({ ctx, group, isMine, onClose }) {
               </Text>
             </Pressable>
           ) : (
+            <>
+            <View style={{ flexDirection: 'row', justifyContent: 'center', gap: 6, marginBottom: 10 }}>
+              {REACTIONS.map((e) => (
+                <Pressable key={e} onPress={() => react(e)} hitSlop={4}
+                  style={{ width: 42, height: 42, borderRadius: 21, alignItems: 'center', justifyContent: 'center', backgroundColor: myReaction === e ? 'rgba(33,192,99,0.35)' : 'rgba(255,255,255,0.12)' }}>
+                  <Text style={{ fontSize: 22 }}>{e}</Text>
+                </Pressable>
+              ))}
+              {(item.allowReshare || item.mentionedMe) && (
+                <Pressable onPress={reshare} hitSlop={4}
+                  style={{ width: 42, height: 42, borderRadius: 21, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.12)' }}>
+                  <Ionicons name="arrow-redo" size={20} color="#fff" />
+                </Pressable>
+              )}
+            </View>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
               <View style={[s.composerBox, { backgroundColor: 'transparent', borderWidth: 1, borderColor: 'rgba(255,255,255,0.5)' }]}>
-                <TextInput style={[s.composerInput, { color: '#fff' }]} placeholder="Reply"
+                <TextInput style={[s.composerInput, { color: '#fff' }]} placeholder={item.question ? 'Answer…' : 'Reply'}
                   placeholderTextColor="rgba(255,255,255,0.7)" value={reply} onChangeText={setReply}
                   onFocus={() => setPaused(true)} onBlur={() => setPaused(false)} />
               </View>
@@ -1096,11 +1185,13 @@ function StatusViewer({ ctx, group, isMine, onClose }) {
                   <Ionicons name="send" size={20} color="#0B141A" />
                 </Pressable>
               ) : (
-                <Pressable onPress={() => sendReply('❤️')} hitSlop={8}>
-                  <Ionicons name="heart-outline" size={30} color="#fff" />
+                <Pressable onPress={() => react('❤️')} hitSlop={8}>
+                  <Ionicons name={myReaction === '❤️' ? 'heart' : 'heart-outline'} size={30}
+                    color={myReaction === '❤️' ? C.bright : '#fff'} />
                 </Pressable>
               )}
             </View>
+            </>
           )}
         </View>
 
@@ -1112,6 +1203,27 @@ function StatusViewer({ ctx, group, isMine, onClose }) {
               <Text style={[s.rowTitle, { padding: 16 }]}>
                 Viewed by {viewers?.length ?? item.viewCount ?? 0}
               </Text>
+              {!!viewerExtra?.audience && (
+                <Text style={[s.hint, { paddingHorizontal: 16, marginBottom: 8 }]}>
+                  Audience: {viewerExtra.audience.mode === 'only' ? `Only share with (${viewerExtra.audience.ids.length})`
+                    : viewerExtra.audience.mode === 'except' ? `My contacts except (${viewerExtra.audience.ids.length})`
+                    : 'My contacts'}
+                  {viewerExtra.audience.mentions?.length ? ` · ${viewerExtra.audience.mentions.length} mentioned` : ''}
+                  {viewerExtra.audience.allowReshare ? ' · Resharing allowed' : ''}
+                </Text>
+              )}
+              {(viewerExtra?.replies || []).length > 0 && (
+                <View style={{ paddingHorizontal: 16, marginBottom: 10 }}>
+                  <Text style={{ color: C.text, fontWeight: '600', marginBottom: 6 }}>
+                    {item.question ? 'Sticker responses' : 'Replies'}
+                  </Text>
+                  {viewerExtra.replies.slice(-5).map((r) => (
+                    <Text key={r.id} style={{ color: C.muted, fontSize: 14, marginBottom: 3 }}>
+                      {r.user?.name || r.user?.username || 'Someone'}: {r.text}
+                    </Text>
+                  ))}
+                </View>
+              )}
               <FlatList windowSize={7} initialNumToRender={12} maxToRenderPerBatch={10} removeClippedSubviews
                 data={viewers || []}
                 keyExtractor={(v, i) => String(uid(v.user || v) ?? i)}
@@ -1121,7 +1233,9 @@ function StatusViewer({ ctx, group, isMine, onClose }) {
                     <View style={s.row}>
                       <Avatar name={u.name || u.username} size={49} uri={api.abs(userAvatar(u))} />
                       <View style={[s.rowBody, s.rowDivider]}>
-                        <Text style={s.rowTitle} numberOfLines={1}>{u.name || u.username}</Text>
+                        <Text style={s.rowTitle} numberOfLines={1}>
+                          {u.name || u.username}{v.liked ? '  💚' : v.reaction ? `  ${v.reaction}` : ''}
+                        </Text>
                         <Text style={s.rowPreview}>{v.viewedAt || v.createdAt ? fmtTime(v.viewedAt || v.createdAt) : `@${u.username || ''}`}</Text>
                       </View>
                     </View>
@@ -1138,6 +1252,16 @@ function StatusViewer({ ctx, group, isMine, onClose }) {
 }
 
 /* Post a status: text on a colour, or photo/video from gallery/camera. */
+function statusPeople(ctx) {
+  const seen = new Map();
+  (ctx.chats || []).forEach((c) => {
+    if (c.type === 'dm' && c.peer && String(c.peer.id) !== String(ctx.me.id)) {
+      seen.set(String(c.peer.id), c.peer);
+    }
+  });
+  return [...seen.values()];
+}
+
 function PostStatusScreen({ ctx, pop, initial }) {
   const { api } = ctx;
   const [text, setText] = useState('');
@@ -1145,6 +1269,54 @@ function PostStatusScreen({ ctx, pop, initial }) {
   const [media, setMedia] = useState(initial || null); // {uri, mime, type}
   const [caption, setCaption] = useState('');
   const [busy, setBusy] = useState(false);
+  const [audience, setAudience] = useState('contacts'); // contacts|except|only
+  const [audienceIds, setAudienceIds] = useState({});
+  const [mentions, setMentions] = useState({});
+  const [musicTitle, setMusicTitle] = useState('');
+  const [musicArtist, setMusicArtist] = useState('');
+  const [question, setQuestion] = useState('');
+  const [allowReshare, setAllowReshare] = useState(false);
+  const [extrasOpen, setExtrasOpen] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const people = statusPeople(ctx);
+
+  useEffect(() => {
+    api.get('/api/status/privacy').then((d) => {
+      if (d.audience) {
+        setAudience(d.audience.mode || 'contacts');
+        const ids = {};
+        (d.audience.ids || []).forEach((id) => { ids[id] = true; });
+        setAudienceIds(ids);
+      }
+    }).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function toggleVoice() {
+    try {
+      if (recording) {
+        await recorder.stop();
+        setRecording(false);
+        if (recorder.uri) setMedia({ uri: recorder.uri, mime: 'audio/m4a', type: 'voice' });
+      } else {
+        const perm = await AudioModule.requestRecordingPermissionsAsync();
+        if (!perm.granted) return Alert.alert('BeraChat', 'Microphone permission is needed for voice status.');
+        await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+        await recorder.prepareToRecordAsync();
+        recorder.record();
+        setRecording(true);
+      }
+    } catch (e) {
+      setRecording(false);
+      if (!isNetworkError(e)) Alert.alert('BeraChat', `Voice status failed: ${e.message}`);
+    }
+  }
+  const toggleIn = (setter) => (id) => setter((prev) => {
+    const next = { ...prev };
+    if (next[id]) delete next[id]; else next[id] = true;
+    return next;
+  });
 
   async function pick(fromCamera) {
     try {
@@ -1162,18 +1334,28 @@ function PostStatusScreen({ ctx, pop, initial }) {
   }
 
   async function post() {
-    if (!media && !text.trim()) return Alert.alert('BeraChat', 'Write something or add a photo/video.');
+    if (!media && !text.trim()) return Alert.alert('BeraChat', 'Write something or add a photo, video or voice note.');
+    const extra = {
+      audience,
+      audienceIds: audience === 'contacts' ? [] : Object.keys(audienceIds),
+      mentions: (media && (media.type === 'image' || media.type === 'video'))
+        ? Object.keys(mentions).slice(0, 5) : [],
+      musicTitle: musicTitle.trim() || undefined,
+      musicArtist: musicArtist.trim() || undefined,
+      question: question.trim() || undefined,
+      allowReshare,
+    };
     // Queue through the outbox: posts instantly online, waits offline.
     if (media) {
       ctx.queueMessage({
         id: localId(), kind: 'status', ownerId: ctx.me.id,
-        payload: { type: media.type, caption: caption.trim() || undefined, body: caption.trim() || undefined },
+        payload: { type: media.type, text: caption.trim() || undefined, bg: color, ...extra },
         localUri: media.uri, mime: media.mime,
       });
     } else {
       ctx.queueMessage({
         id: localId(), kind: 'status', ownerId: ctx.me.id,
-        payload: { type: 'text', body: text.trim(), text: text.trim(), bgColor: color, backgroundColor: color },
+        payload: { type: 'text', text: text.trim(), bg: color, ...extra },
       });
     }
     pop();
@@ -1184,6 +1366,7 @@ function PostStatusScreen({ ctx, pop, initial }) {
       <ScreenHeader title="Status" onBack={pop}
         right={(
           <View style={{ flexDirection: 'row' }}>
+            <IconBtn name={recording ? 'stop-circle' : 'mic-outline'} onPress={toggleVoice} />
             <IconBtn name="images-outline" onPress={() => pick(false)} />
             <IconBtn name="camera-outline" onPress={() => pick(true)} />
           </View>
@@ -1192,7 +1375,14 @@ function PostStatusScreen({ ctx, pop, initial }) {
         <View style={{ flex: 1, backgroundColor: '#000' }}>
           {media.type === 'video'
             ? <StatusVideo uri={media.uri} paused={false} />
-            : <CachedImage source={{ uri: media.uri }} style={{ flex: 1, width: '100%' }} resizeMode="contain" />}
+            : media.type === 'voice'
+              ? (
+                <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: color }}>
+                  <Ionicons name="mic" size={56} color="#fff" />
+                  <Text style={{ color: '#fff', fontSize: 17, marginTop: 12 }}>Voice status ready</Text>
+                </View>
+              )
+              : <CachedImage source={{ uri: media.uri }} style={{ flex: 1, width: '100%' }} resizeMode="contain" />}
           <IconBtn name="close" color="#fff" onPress={() => setMedia(null)}
             style={{ position: 'absolute', top: 10, right: 10, backgroundColor: 'rgba(0,0,0,0.45)', borderRadius: 20 }} />
         </View>
@@ -1217,6 +1407,66 @@ function PostStatusScreen({ ctx, pop, initial }) {
           ))}
         </ScrollView>
       )}
+      <View style={{ paddingHorizontal: 14, paddingVertical: 8, backgroundColor: C.surface }}>
+        <Pressable onPress={() => setExtrasOpen(!extrasOpen)}
+          style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Ionicons name="people-outline" size={20} color={C.accent} />
+          <Text style={{ color: C.text, fontSize: 15, flex: 1 }}>
+            {audience === 'only' ? `Only share with (${Object.keys(audienceIds).length})`
+              : audience === 'except' ? `My contacts except (${Object.keys(audienceIds).length})`
+              : 'My contacts'}
+          </Text>
+          <Ionicons name={extrasOpen ? 'chevron-up' : 'chevron-down'} size={20} color={C.muted} />
+        </Pressable>
+        {extrasOpen && (
+          <ScrollView style={{ maxHeight: 320 }} showsVerticalScrollIndicator={false}>
+            {[['contacts', 'My contacts'], ['except', 'My contacts except…'], ['only', 'Only share with…']].map(([mode, label]) => (
+              <Pressable key={mode} onPress={() => setAudience(mode)}
+                style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 9 }}>
+                <Ionicons name={audience === mode ? 'radio-button-on' : 'radio-button-off'} size={22}
+                  color={audience === mode ? C.accent : C.muted} />
+                <Text style={{ color: C.text, fontSize: 15 }}>{label}</Text>
+              </Pressable>
+            ))}
+            {audience !== 'contacts' && people.map((u) => (
+              <Pressable key={String(u.id)} onPress={() => toggleIn(setAudienceIds)(String(u.id))}
+                style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 7, paddingLeft: 32 }}>
+                <Ionicons name={audienceIds[u.id] ? 'checkbox' : 'square-outline'} size={22}
+                  color={audienceIds[u.id] ? C.accent : C.muted} />
+                <Text style={{ color: C.text, fontSize: 15 }}>{u.name || u.username}</Text>
+              </Pressable>
+            ))}
+            {audience !== 'contacts' && !people.length && (
+              <Text style={s.hint}>Chat with someone first — people you chat with appear here.</Text>
+            )}
+            <Text style={{ color: C.muted, fontSize: 13, marginTop: 12, marginBottom: 4 }}>
+              Mention up to 5 people (photo/video status)
+            </Text>
+            {people.map((u) => (
+              <Pressable key={`m-${u.id}`} onPress={() => toggleIn(setMentions)(String(u.id))}
+                style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 7 }}>
+                <Ionicons name={mentions[u.id] ? 'checkbox' : 'square-outline'} size={22}
+                  color={mentions[u.id] ? C.accent : C.muted} />
+                <Text style={{ color: C.text, fontSize: 15 }}>@{u.username || u.name}</Text>
+              </Pressable>
+            ))}
+            <TextInput style={[s.composerInput, { backgroundColor: C.raised, borderRadius: 10, paddingHorizontal: 12, marginTop: 10 }]}
+              placeholder="🎵 Music title (sticker)" placeholderTextColor={C.muted}
+              value={musicTitle} onChangeText={setMusicTitle} />
+            <TextInput style={[s.composerInput, { backgroundColor: C.raised, borderRadius: 10, paddingHorizontal: 12, marginTop: 8 }]}
+              placeholder="Music artist" placeholderTextColor={C.muted}
+              value={musicArtist} onChangeText={setMusicArtist} />
+            <TextInput style={[s.composerInput, { backgroundColor: C.raised, borderRadius: 10, paddingHorizontal: 12, marginTop: 8 }]}
+              placeholder="❓ Question sticker — ask something" placeholderTextColor={C.muted}
+              value={question} onChangeText={setQuestion} />
+            <View style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 12 }}>
+              <Text style={{ color: C.text, fontSize: 15, flex: 1 }}>Allow resharing</Text>
+              <Switch value={allowReshare} onValueChange={setAllowReshare}
+                trackColor={{ true: C.accentDim, false: C.raised }} thumbColor={allowReshare ? C.accent : C.muted} />
+            </View>
+          </ScrollView>
+        )}
+      </View>
       <View style={s.composer}>
         {media && (
           <View style={s.composerBox}>
@@ -1238,8 +1488,52 @@ function UpdatesTab({ ctx }) {
   const [viewer, setViewer] = useState(null); // {group, isMine}
   const [menu, setMenu] = useState(false);
   const { mine, groups } = statusData;
-  const recent = groups.filter((g) => !g.viewed);
-  const viewed = groups.filter((g) => g.viewed);
+  const recent = groups.filter((g) => !g.viewed && !g.muted);
+  const viewed = groups.filter((g) => g.viewed && !g.muted);
+  const mutedGroups = groups.filter((g) => g.muted);
+  const [mutedOpen, setMutedOpen] = useState(false);
+  const [privacyOpen, setPrivacyOpen] = useState(false);
+  const [privacyMode, setPrivacyMode] = useState('contacts');
+  const [privacyIds, setPrivacyIds] = useState({});
+  const people = statusPeople(ctx);
+
+  async function openPrivacy() {
+    try {
+      const d = await api.get('/api/status/privacy');
+      if (d.audience) {
+        setPrivacyMode(d.audience.mode || 'contacts');
+        const ids = {};
+        (d.audience.ids || []).forEach((id) => { ids[id] = true; });
+        setPrivacyIds(ids);
+      }
+    } catch { /* keep defaults */ }
+    setPrivacyOpen(true);
+  }
+  async function savePrivacy() {
+    try {
+      await api.put('/api/status/privacy', {
+        mode: privacyMode,
+        ids: privacyMode === 'contacts' ? [] : Object.keys(privacyIds),
+      });
+      setPrivacyOpen(false);
+      Alert.alert('BeraChat', 'Status privacy saved. It applies to new status updates.');
+    } catch (e) { alertError(e); }
+  }
+  function muteGroup(g) {
+    Alert.alert(g.user?.name || 'Status', g.muted
+      ? 'Unmute this status? Their updates return to Recent updates.'
+      : 'Mute this status? Their updates move to the Muted section. They can still see yours.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: g.muted ? 'Unmute' : 'Mute', onPress: async () => {
+          try {
+            await api.post('/api/status/mute', { userId: uid(g.user), muted: !g.muted });
+            refreshStatus();
+          } catch (e) { alertError(e); }
+        },
+      },
+    ]);
+  }
   const channels = chats.filter((c) => c.type === 'channel');
 
   useEffect(() => { refreshStatus(); }, []); // statusData is cached; refresh silently
@@ -1247,6 +1541,7 @@ function UpdatesTab({ ctx }) {
   const statusRow = (g) => (
     <Pressable key={String(uid(g.user))} style={s.row}
       onPress={() => setViewer({ group: g, isMine: false })}
+      onLongPress={() => muteGroup(g)}
       android_ripple={{ color: 'rgba(233,237,239,0.06)' }}>
       <RingAvatar name={g.user?.name || g.user?.username} uri={api.abs(userAvatar(g.user))}
         size={49} segments={g.items.length} viewed={g.viewed} />
@@ -1284,6 +1579,16 @@ function UpdatesTab({ ctx }) {
         {recent.map(statusRow)}
         {viewed.length > 0 && <SectionLabel>Viewed updates</SectionLabel>}
         {viewed.map(statusRow)}
+        {mutedGroups.length > 0 && (
+          <>
+            <Pressable onPress={() => setMutedOpen(!mutedOpen)}
+              style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingRight: 16 }}>
+              <SectionLabel>Muted updates</SectionLabel>
+              <Ionicons name={mutedOpen ? 'chevron-up' : 'chevron-down'} size={20} color={C.muted} />
+            </Pressable>
+            {mutedOpen && mutedGroups.map(statusRow)}
+          </>
+        )}
         {!groups.length && (
           <Text style={[s.hint, { paddingHorizontal: 16, marginTop: 6 }]}>
             No status updates yet. When your contacts post, they'll appear here for 24 hours.
@@ -1325,7 +1630,7 @@ function UpdatesTab({ ctx }) {
         <MaterialCommunityIcons name="pencil" size={20} color={C.accent} />
       </Pressable>
       <MenuModal visible={menu} onClose={() => setMenu(false)} items={[
-        { label: 'Status privacy', onPress: () => push({ name: 'privacy' }) },
+        { label: 'Status privacy', onPress: openPrivacy },
         { label: 'Create channel', onPress: () => push({ name: 'newChannel' }) },
         { label: 'Settings', onPress: () => push({ name: 'you' }) },
       ]} />
@@ -1333,6 +1638,48 @@ function UpdatesTab({ ctx }) {
         <StatusViewer ctx={ctx} group={viewer.group} isMine={viewer.isMine}
           onClose={() => { setViewer(null); refreshStatus(); }} />
       )}
+      <Modal visible={privacyOpen} transparent animationType="slide" onRequestClose={() => setPrivacyOpen(false)}>
+        <View style={{ flex: 1, backgroundColor: C.bg, paddingTop: TOP_INSET }}>
+          <ScreenHeader title="Status privacy" onBack={() => setPrivacyOpen(false)} />
+          <Text style={[s.hint, { paddingHorizontal: 16, marginBottom: 8 }]}>
+            Who can see your status updates. Changes apply to new updates, not ones already shared.
+          </Text>
+          <ScrollView contentContainerStyle={{ paddingBottom: 30 }}>
+            {[['contacts', 'My contacts'], ['except', 'My contacts except…'], ['only', 'Only share with…']].map(([mode, label]) => (
+              <Pressable key={mode} onPress={() => setPrivacyMode(mode)} style={s.row}>
+                <Ionicons name={privacyMode === mode ? 'radio-button-on' : 'radio-button-off'} size={24}
+                  color={privacyMode === mode ? C.accent : C.muted} />
+                <View style={[s.rowBody, s.rowDivider, { marginLeft: 12 }]}>
+                  <Text style={s.rowTitle}>{label}</Text>
+                </View>
+              </Pressable>
+            ))}
+            {privacyMode !== 'contacts' && people.map((u) => (
+              <Pressable key={String(u.id)} style={s.row}
+                onPress={() => setPrivacyIds((prev) => {
+                  const next = { ...prev };
+                  if (next[u.id]) delete next[u.id]; else next[u.id] = true;
+                  return next;
+                })}>
+                <Avatar name={u.name || u.username} size={49} uri={api.abs(userAvatar(u))} />
+                <View style={[s.rowBody, s.rowDivider, { marginLeft: 12, flexDirection: 'row', alignItems: 'center' }]}>
+                  <Text style={[s.rowTitle, { flex: 1 }]}>{u.name || u.username}</Text>
+                  <Ionicons name={privacyIds[u.id] ? 'checkbox' : 'square-outline'} size={24}
+                    color={privacyIds[u.id] ? C.accent : C.muted} />
+                </View>
+              </Pressable>
+            ))}
+            {privacyMode !== 'contacts' && !people.length && (
+              <Text style={[s.hint, { paddingHorizontal: 16 }]}>
+                Chat with someone first — people you chat with appear here.
+              </Text>
+            )}
+            <Pressable style={[s.primaryBtn, { margin: 16 }]} onPress={savePrivacy}>
+              <Text style={s.primaryBtnText}>Save</Text>
+            </Pressable>
+          </ScrollView>
+        </View>
+      </Modal>
     </View>
   );
 }

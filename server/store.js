@@ -47,6 +47,15 @@ function normalizePrivacy(privacy, base = DEFAULT_PRIVACY) {
     for (const k of ['lastSeen', 'photo', 'about']) {
       if (privacy[k] !== undefined) out[k] = privacy[k] === 'everyone' ? 'everyone' : 'nobody';
     }
+    if (privacy.statusAudience && typeof privacy.statusAudience === 'object') {
+      const mode = ['contacts', 'except', 'only'].includes(privacy.statusAudience.mode)
+        ? privacy.statusAudience.mode : 'contacts';
+      out.statusAudience = {
+        mode,
+        ids: Array.isArray(privacy.statusAudience.ids)
+          ? privacy.statusAudience.ids.filter((x) => typeof x === 'string').slice(0, 1000) : [],
+      };
+    } else if (base.statusAudience) out.statusAudience = base.statusAudience;
   }
   return out;
 }
@@ -65,6 +74,9 @@ class MemoryStore {
     this.blocks = []; // {blockerId,blockedId}
     this.statuses = new Map();
     this.statusViews = []; // {statusId,viewerId,viewedAt}
+    this.statusReactions = []; // {statusId,userId,emoji,createdAt}
+    this.statusReplies = []; // {id,statusId,userId,text,createdAt}
+    this.statusMutes = []; // {userId,mutedUserId}
     this.broadcasts = new Map();
     this.broadcastMembers = []; // {broadcastId,userId}
     this.starred = []; // {userId,messageId,createdAt}
@@ -370,6 +382,36 @@ class MemoryStore {
     const set = new Set(statusIds);
     return this.statusViews.filter((v) => set.has(v.statusId)).map((v) => ({ ...v }));
   }
+  async updateStatus(id, fields) {
+    const st = this.statuses.get(id);
+    if (!st) return null;
+    Object.assign(st, fields);
+    return { ...st };
+  }
+  async setStatusReaction(statusId, userId, emoji) {
+    this.statusReactions = this.statusReactions.filter((r) => !(r.statusId === statusId && r.userId === userId));
+    if (emoji) this.statusReactions.push({ statusId, userId, emoji, createdAt: nowIso() });
+    return this.listStatusReactions(statusId);
+  }
+  async listStatusReactions(statusId) {
+    return this.statusReactions.filter((r) => r.statusId === statusId).map((r) => ({ ...r }));
+  }
+  async addStatusReply(statusId, userId, text) {
+    const reply = { id: uuid(), statusId, userId, text, createdAt: nowIso() };
+    this.statusReplies.push(reply);
+    return { ...reply };
+  }
+  async listStatusReplies(statusId) {
+    return this.statusReplies.filter((r) => r.statusId === statusId).map((r) => ({ ...r }));
+  }
+  async setStatusMute(userId, mutedUserId, muted) {
+    this.statusMutes = this.statusMutes.filter((m) => !(m.userId === userId && m.mutedUserId === mutedUserId));
+    if (muted) this.statusMutes.push({ userId, mutedUserId });
+    return !!muted;
+  }
+  async listStatusMutes(userId) {
+    return this.statusMutes.filter((m) => m.userId === userId).map((m) => m.mutedUserId);
+  }
 
   /* broadcast lists */
   async createBroadcast(b) {
@@ -645,6 +687,38 @@ CREATE INDEX IF NOT EXISTS berachat_statuses_expiry_idx
   ON berachat.statuses (expires_at);
 CREATE INDEX IF NOT EXISTS berachat_statuses_user_idx
   ON berachat.statuses (user_id, created_at);
+ALTER TABLE berachat.statuses ADD COLUMN IF NOT EXISTS audience TEXT NOT NULL DEFAULT 'contacts';
+ALTER TABLE berachat.statuses ADD COLUMN IF NOT EXISTS audience_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE berachat.statuses ADD COLUMN IF NOT EXISTS mentions JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE berachat.statuses ADD COLUMN IF NOT EXISTS music_title TEXT;
+ALTER TABLE berachat.statuses ADD COLUMN IF NOT EXISTS music_artist TEXT;
+ALTER TABLE berachat.statuses ADD COLUMN IF NOT EXISTS question TEXT;
+ALTER TABLE berachat.statuses ADD COLUMN IF NOT EXISTS allow_reshare BOOLEAN NOT NULL DEFAULT FALSE;
+DO $$ BEGIN
+  ALTER TABLE berachat.statuses DROP CONSTRAINT IF EXISTS statuses_type_check;
+  ALTER TABLE berachat.statuses ADD CONSTRAINT statuses_type_check
+    CHECK (type IN ('text','image','video','voice'));
+EXCEPTION WHEN others THEN NULL; END $$;
+CREATE TABLE IF NOT EXISTS berachat.status_reactions (
+  status_id TEXT NOT NULL REFERENCES berachat.statuses(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  emoji TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (status_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS berachat.status_replies (
+  id TEXT PRIMARY KEY,
+  status_id TEXT NOT NULL REFERENCES berachat.statuses(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  text TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS berachat.status_mutes (
+  user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  muted_user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, muted_user_id)
+);
 CREATE TABLE IF NOT EXISTS berachat.status_views (
   status_id TEXT NOT NULL REFERENCES berachat.statuses(id) ON DELETE CASCADE,
   viewer_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
@@ -847,6 +921,11 @@ const mapReaction = (r) => ({ messageId: r.message_id, userId: r.user_id, emoji:
 const mapStatus = (r) => r && ({
   id: r.id, userId: r.user_id, type: r.type, text: r.text, mediaUrl: r.media_url,
   bg: r.bg, createdAt: toIso(r.created_at), expiresAt: toIso(r.expires_at),
+  audience: r.audience || 'contacts',
+  audienceIds: Array.isArray(r.audience_ids) ? r.audience_ids : [],
+  mentions: Array.isArray(r.mentions) ? r.mentions : [],
+  musicTitle: r.music_title || null, musicArtist: r.music_artist || null,
+  question: r.question || null, allowReshare: !!r.allow_reshare,
 });
 const mapStatusView = (r) => ({ statusId: r.status_id, viewerId: r.viewer_id, viewedAt: toIso(r.viewed_at) });
 const mapBroadcast = (r) => r && ({
@@ -1258,10 +1337,13 @@ class PgStore {
   /* statuses */
   async createStatus(st) {
     const { rows } = await this.q(
-      `INSERT INTO berachat.statuses (id, user_id, type, text, media_url, bg, expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      `INSERT INTO berachat.statuses (id, user_id, type, text, media_url, bg, expires_at,
+         audience, audience_ids, mentions, music_title, music_artist, question, allow_reshare)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,$13,$14) RETURNING *`,
       [st.id || uuid(), st.userId, st.type, st.text || null, st.mediaUrl || null,
-       st.bg || null, st.expiresAt]
+       st.bg || null, st.expiresAt, st.audience || 'contacts',
+       JSON.stringify(st.audienceIds || []), JSON.stringify(st.mentions || []),
+       st.musicTitle || null, st.musicArtist || null, st.question || null, !!st.allowReshare]
     );
     return mapStatus(rows[0]);
   }
@@ -1300,6 +1382,76 @@ class PgStore {
       'SELECT * FROM berachat.status_views WHERE status_id = ANY($1)', [statusIds]
     );
     return rows.map(mapStatusView);
+  }
+  async updateStatus(id, fields) {
+    const cols = { text: 'text', bg: 'bg' };
+    const sets = []; const vals = [];
+    for (const [k, col] of Object.entries(cols)) {
+      if (fields[k] !== undefined) { vals.push(fields[k]); sets.push(`${col}=$${vals.length}`); }
+    }
+    if (!sets.length) return this.getStatus(id);
+    vals.push(id);
+    const { rows } = await this.q(
+      `UPDATE berachat.statuses SET ${sets.join(', ')} WHERE id=$${vals.length} RETURNING *`, vals
+    );
+    return mapStatus(rows[0]) || null;
+  }
+  async setStatusReaction(statusId, userId, emoji) {
+    if (!emoji) {
+      await this.q('DELETE FROM berachat.status_reactions WHERE status_id=$1 AND user_id=$2', [statusId, userId]);
+    } else {
+      await this.q(
+        `INSERT INTO berachat.status_reactions (status_id, user_id, emoji) VALUES ($1,$2,$3)
+         ON CONFLICT (status_id, user_id) DO UPDATE SET emoji = EXCLUDED.emoji`,
+        [statusId, userId, emoji]
+      );
+    }
+    return this.listStatusReactions(statusId);
+  }
+  async listStatusReactions(statusId) {
+    const { rows } = await this.q(
+      'SELECT * FROM berachat.status_reactions WHERE status_id=$1 ORDER BY created_at ASC', [statusId]
+    );
+    return rows.map((r) => ({
+      statusId: r.status_id, userId: r.user_id, emoji: r.emoji, createdAt: toIso(r.created_at),
+    }));
+  }
+  async addStatusReply(statusId, userId, text) {
+    const { rows } = await this.q(
+      `INSERT INTO berachat.status_replies (id, status_id, user_id, text)
+       VALUES ($1,$2,$3,$4) RETURNING *`,
+      [uuid(), statusId, userId, text]
+    );
+    const r = rows[0];
+    return { id: r.id, statusId: r.status_id, userId: r.user_id, text: r.text, createdAt: toIso(r.created_at) };
+  }
+  async listStatusReplies(statusId) {
+    const { rows } = await this.q(
+      'SELECT * FROM berachat.status_replies WHERE status_id=$1 ORDER BY created_at ASC', [statusId]
+    );
+    return rows.map((r) => ({
+      id: r.id, statusId: r.status_id, userId: r.user_id, text: r.text, createdAt: toIso(r.created_at),
+    }));
+  }
+  async setStatusMute(userId, mutedUserId, muted) {
+    if (muted) {
+      await this.q(
+        `INSERT INTO berachat.status_mutes (user_id, muted_user_id) VALUES ($1,$2)
+         ON CONFLICT DO NOTHING`, [userId, mutedUserId]
+      );
+    } else {
+      await this.q(
+        'DELETE FROM berachat.status_mutes WHERE user_id=$1 AND muted_user_id=$2',
+        [userId, mutedUserId]
+      );
+    }
+    return !!muted;
+  }
+  async listStatusMutes(userId) {
+    const { rows } = await this.q(
+      'SELECT muted_user_id FROM berachat.status_mutes WHERE user_id=$1', [userId]
+    );
+    return rows.map((r) => r.muted_user_id);
   }
 
   /* broadcast lists */

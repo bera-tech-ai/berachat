@@ -517,19 +517,49 @@ async function ensureDm(userId, otherId) {
 }
 
 const STATUS_TTL_MS = 24 * 3600 * 1000;
-function publicStatusItem(st, { viewCount = 0, viewedByMe = false } = {}) {
+function publicStatusItem(st, { viewCount = 0, viewedByMe = false, viewerId = null } = {}) {
+  const mine = viewerId && st.userId === viewerId;
   return {
     id: st.id,
     userId: st.userId,
     type: st.type,
     text: st.text || null,
+    caption: st.type === 'text' ? null : (st.text || null),
     mediaUrl: st.mediaUrl || null,
     bg: st.bg || null,
     createdAt: st.createdAt,
     expiresAt: st.expiresAt,
     viewedByMe: !!viewedByMe,
     viewCount,
+    musicTitle: st.musicTitle || null,
+    musicArtist: st.musicArtist || null,
+    question: st.question || null,
+    allowReshare: !!st.allowReshare,
+    mentionedMe: !!(viewerId && (st.mentions || []).includes(viewerId)),
+    // Audience details are owner-only (WhatsApp Audience summary).
+    ...(mine ? {
+      audience: st.audience || 'contacts',
+      audienceIds: st.audienceIds || [],
+      mentions: st.mentions || [],
+    } : {}),
   };
+}
+function statusVisibleTo(st, viewerId, blockedIds) {
+  if (st.userId === viewerId) return true;
+  if (blockedIds && blockedIds.has(st.userId)) return false;
+  if ((st.mentions || []).includes(viewerId)) return true;
+  const mode = st.audience || 'contacts';
+  if (mode === 'only') return (st.audienceIds || []).includes(viewerId);
+  if (mode === 'except') return !(st.audienceIds || []).includes(viewerId);
+  return true; // 'contacts': everyone not blocked (no address-book graph server-side)
+}
+async function cleanUserIds(ids, selfId, max = 1000) {
+  const out = [];
+  for (const id of [...new Set(Array.isArray(ids) ? ids : [])].slice(0, max)) {
+    if (typeof id !== 'string' || id === selfId) continue;
+    if (await store.getUserById(id)) out.push(id);
+  }
+  return out;
 }
 function statusUser(u, viewerId) {
   const pub = publicUser(u, viewerId);
@@ -1558,30 +1588,84 @@ async function route(req, res) {
   }
 
   /* ---- status (24h) ---- */
+  if (method === 'GET' && pathname === '/api/status/privacy') {
+    const aud = normalizePrivacy(user.privacy || {}).statusAudience
+      || { mode: 'contacts', ids: [] };
+    return sendJson(res, 200, { audience: aud });
+  }
+  if ((method === 'PUT' || method === 'POST') && pathname === '/api/status/privacy') {
+    const body = await readJson(req);
+    const mode = ['contacts', 'except', 'only'].includes(body.mode) ? body.mode : 'contacts';
+    const ids = mode === 'contacts' ? [] : await cleanUserIds(body.ids, user.id);
+    const privacy = normalizePrivacy(
+      { statusAudience: { mode, ids } }, normalizePrivacy(user.privacy || {})
+    );
+    await store.updateUser(user.id, { privacy });
+    return sendJson(res, 200, { audience: privacy.statusAudience });
+  }
+  if (method === 'POST' && pathname === '/api/status/mute') {
+    const body = await readJson(req);
+    const targetId = String(body.userId || '');
+    if (!targetId || targetId === user.id || !(await store.getUserById(targetId))) {
+      throw new HttpError(400, 'A valid userId is required');
+    }
+    const muted = await store.setStatusMute(user.id, targetId, body.muted !== false);
+    return sendJson(res, 200, { ok: true, userId: targetId, muted });
+  }
+
   if (method === 'POST' && pathname === '/api/status') {
     const body = await readJson(req);
-    const type = ['text', 'image', 'video'].includes(body.type) ? body.type : null;
-    if (!type) throw new HttpError(400, "type must be 'text', 'image' or 'video'");
-    const text = body.text != null ? String(body.text).trim() : null;
+    const type = ['text', 'image', 'video', 'voice'].includes(body.type) ? body.type : null;
+    if (!type) throw new HttpError(400, "type must be 'text', 'image', 'video' or 'voice'");
+    const text = (body.text != null ? String(body.text)
+      : body.caption != null ? String(body.caption)
+      : body.body != null ? String(body.body) : '').trim() || null;
     const mediaUrl = body.mediaUrl ? String(body.mediaUrl) : null;
-    const bg = body.bg ? String(body.bg).slice(0, 64) : null;
+    const bg = (body.bg || body.bgColor || body.backgroundColor)
+      ? String(body.bg || body.bgColor || body.backgroundColor).slice(0, 64) : null;
     if (type === 'text' && !text) throw new HttpError(400, 'text is required for a text status');
-    if (type !== 'text' && !mediaUrl) throw new HttpError(400, 'mediaUrl is required for an image/video status');
+    if (type !== 'text' && !mediaUrl) throw new HttpError(400, 'mediaUrl is required for an image/video/voice status');
     if (text && text.length > 1000) throw new HttpError(400, 'Status text is too long (max 1000 chars)');
-    // Optional ttlMs (capped at 24h) — mainly so expiry is testable.
+    // Audience: per-post, else the saved Status privacy default.
+    const saved = normalizePrivacy(user.privacy || {}).statusAudience;
+    const audience = ['contacts', 'except', 'only'].includes(body.audience)
+      ? body.audience : (saved ? saved.mode : 'contacts');
+    const audienceIds = audience === 'contacts' ? []
+      : await cleanUserIds(body.audienceIds != null ? body.audienceIds : (saved ? saved.ids : []), user.id);
+    const mentions = (type === 'image' || type === 'video')
+      ? await cleanUserIds(body.mentions, user.id, 5) : [];
     const ttlMs = body.ttlMs != null
       ? Math.max(0, Math.min(Number(body.ttlMs) || 0, STATUS_TTL_MS))
       : STATUS_TTL_MS;
     const status = await store.createStatus({
-      userId: user.id, type, text: text || null, mediaUrl, bg,
+      userId: user.id, type, text, mediaUrl, bg,
+      audience, audienceIds, mentions,
+      musicTitle: body.musicTitle ? String(body.musicTitle).slice(0, 120) : null,
+      musicArtist: body.musicArtist ? String(body.musicArtist).slice(0, 120) : null,
+      question: body.question ? String(body.question).slice(0, 200) : null,
+      allowReshare: !!body.allowReshare,
       expiresAt: new Date(Date.now() + ttlMs).toISOString(),
     });
-    const item = publicStatusItem(status);
+    const item = publicStatusItem(status, { viewerId: user.id });
     const blockedIds = new Set(await store.listBlockedEitherIds(user.id));
     for (const onlineId of socketsByUser.keys()) {
-      if (onlineId !== user.id && !blockedIds.has(onlineId)) {
-        sendToUser(onlineId, { type: 'status:new', status: item, user: statusUser(user, onlineId) });
+      if (onlineId !== user.id && statusVisibleTo(status, onlineId, blockedIds)) {
+        sendToUser(onlineId, {
+          type: 'status:new',
+          status: publicStatusItem(status, { viewerId: onlineId }),
+          user: statusUser(user, onlineId),
+        });
       }
+    }
+    // Mentioned people get a DM heads-up (WhatsApp mention notification).
+    for (const mentionedId of mentions) {
+      try {
+        const chat = await ensureDm(user.id, mentionedId);
+        await createAndBroadcastMessage(chat, user, {
+          type: 'text', body: '@ Mentioned you in a status update',
+          mediaUrl: null, replyToId: null,
+        });
+      } catch { /* mention DM is best-effort */ }
     }
     return sendJson(res, 201, { status: item });
   }
@@ -1589,7 +1673,8 @@ async function route(req, res) {
   if (method === 'GET' && pathname === '/api/status') {
     const active = await store.listActiveStatuses();
     const blockedIds = new Set(await store.listBlockedEitherIds(user.id));
-    const visible = active.filter((st) => st.userId === user.id || !blockedIds.has(st.userId));
+    const visible = active.filter((st) => statusVisibleTo(st, user.id, blockedIds));
+    const mutedIds = new Set(await store.listStatusMutes(user.id));
     const views = await store.listStatusViewsForStatuses(visible.map((st) => st.id));
     const viewCountBy = new Map();
     const viewedByMe = new Set();
@@ -1603,6 +1688,7 @@ async function route(req, res) {
       byUser.get(st.userId).push(publicStatusItem(st, {
         viewCount: viewCountBy.get(st.id) || 0,
         viewedByMe: st.userId === user.id ? false : viewedByMe.has(st.id),
+        viewerId: user.id,
       }));
     }
     const statuses = [];
@@ -1610,7 +1696,7 @@ async function route(req, res) {
       const owner = await store.getUserById(ownerId);
       if (!owner || owner.isSystem) continue;
       items.sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1)); // oldest first (play order)
-      statuses.push({ user: statusUser(owner, user.id), items });
+      statuses.push({ user: statusUser(owner, user.id), items, muted: mutedIds.has(ownerId) });
     }
     // Own status first, then most-recently-updated first.
     statuses.sort((a, b) => {
@@ -1632,7 +1718,8 @@ async function route(req, res) {
     if (method === 'POST' && seg[3] === 'view') {
       if (expired) throw new HttpError(410, 'Status has expired');
       if (status.userId !== user.id) {
-        if (await store.isBlockedEither(user.id, status.userId)) throw new HttpError(403, 'Blocked');
+        const blockedIds = new Set(await store.listBlockedEitherIds(user.id));
+        if (!statusVisibleTo(status, user.id, blockedIds)) throw new HttpError(403, 'This status is not shared with you');
         await store.addStatusView(statusId, user.id);
         const views = await store.listStatusViews(statusId);
         sendToUser(status.userId, {
@@ -1646,14 +1733,98 @@ async function route(req, res) {
 
     if (method === 'GET' && seg[3] === 'viewers') {
       if (status.userId !== user.id) throw new HttpError(403, 'Only the status owner can see viewers');
-      const views = await store.listStatusViews(statusId);
+      const [views, reactions, replies] = await Promise.all([
+        store.listStatusViews(statusId),
+        store.listStatusReactions(statusId),
+        store.listStatusReplies(statusId),
+      ]);
+      const reactionBy = new Map(reactions.map((r) => [r.userId, r.emoji]));
       const viewers = [];
       for (const v of views) {
         const viewer = await store.getUserById(v.viewerId);
-        if (viewer) viewers.push({ user: publicUser(viewer, user.id), viewedAt: v.viewedAt });
+        if (viewer) {
+          viewers.push({
+            user: publicUser(viewer, user.id), viewedAt: v.viewedAt,
+            liked: reactionBy.get(v.viewerId) === '❤️',
+            reaction: reactionBy.get(v.viewerId) || null,
+          });
+        }
       }
       viewers.sort((a, b) => (a.viewedAt < b.viewedAt ? -1 : 1));
-      return sendJson(res, 200, { viewers, viewCount: viewers.length });
+      const replyList = [];
+      for (const r of replies) {
+        const u = await store.getUserById(r.userId);
+        replyList.push({
+          id: r.id, text: r.text, createdAt: r.createdAt,
+          user: u ? publicUser(u, user.id) : null,
+        });
+      }
+      return sendJson(res, 200, {
+        viewers, viewCount: viewers.length,
+        reactions: reactions.map((r) => ({ userId: r.userId, emoji: r.emoji })),
+        replies: replyList,
+        audience: {
+          mode: status.audience || 'contacts',
+          ids: status.audienceIds || [],
+          mentions: status.mentions || [],
+          allowReshare: !!status.allowReshare,
+        },
+      });
+    }
+
+    if (method === 'POST' && seg[3] === 'react') {
+      if (status.userId === user.id) throw new HttpError(400, 'You cannot react to your own status');
+      if (expired) throw new HttpError(410, 'Status has expired');
+      const blockedIds = new Set(await store.listBlockedEitherIds(user.id));
+      if (!statusVisibleTo(status, user.id, blockedIds)) throw new HttpError(403, 'This status is not shared with you');
+      const body = await readJson(req);
+      const emoji = String(body.emoji || '').trim();
+      const reactions = await store.setStatusReaction(statusId, user.id, emoji);
+      sendToUser(status.userId, { type: 'status:react', statusId, userId: user.id, emoji });
+      if (emoji && emoji !== '❤️') {
+        // Emoji reactions land in the shared chat, labelled Status (WhatsApp).
+        try {
+          const chat = await ensureDm(user.id, status.userId);
+          await createAndBroadcastMessage(chat, user, {
+            type: 'text', body: `${emoji} Reacted to your status`,
+            mediaUrl: null, replyToId: null,
+          });
+        } catch { /* best-effort */ }
+      }
+      return sendJson(res, 200, {
+        ok: true, statusId, emoji: emoji || null,
+        reactions: reactions.map((r) => ({ userId: r.userId, emoji: r.emoji })),
+      });
+    }
+
+    if (method === 'POST' && seg[3] === 'reshare') {
+      if (expired) throw new HttpError(410, 'Status has expired');
+      const blockedIds = new Set(await store.listBlockedEitherIds(user.id));
+      if (!statusVisibleTo(status, user.id, blockedIds)) throw new HttpError(403, 'This status is not shared with you');
+      const mentioned = (status.mentions || []).includes(user.id);
+      if (!status.allowReshare && !mentioned && status.userId !== user.id) {
+        throw new HttpError(403, 'The owner has not allowed resharing this status');
+      }
+      const copy = await store.createStatus({
+        userId: user.id, type: status.type, text: status.text,
+        mediaUrl: status.mediaUrl, bg: status.bg,
+        audience: 'contacts', audienceIds: [], mentions: [],
+        musicTitle: status.musicTitle, musicArtist: status.musicArtist,
+        question: status.question, allowReshare: false,
+        expiresAt: new Date(Date.now() + STATUS_TTL_MS).toISOString(),
+      });
+      return sendJson(res, 201, { status: publicStatusItem(copy, { viewerId: user.id }) });
+    }
+
+    if (method === 'PATCH' && !seg[3]) {
+      if (status.userId !== user.id) throw new HttpError(403, 'Only the status owner can edit it');
+      if (Date.now() - new Date(status.createdAt).getTime() > 15 * 60 * 1000) {
+        throw new HttpError(400, 'Status captions can only be edited within 15 minutes');
+      }
+      const body = await readJson(req);
+      const text = String(body.text != null ? body.text : (body.caption || '')).trim();
+      const updated = await store.updateStatus(statusId, { text: text || null });
+      return sendJson(res, 200, { status: publicStatusItem(updated, { viewerId: user.id }) });
     }
 
     if (method === 'POST' && seg[3] === 'reply') {
@@ -1662,8 +1833,12 @@ async function route(req, res) {
       const body = await readJson(req);
       const text = body.text != null ? String(body.text).trim() : '';
       if (!text) throw new HttpError(400, 'text is required');
-      if (await store.isBlockedEither(user.id, status.userId)) throw new HttpError(403, 'Blocked');
-      const snippet = status.type === 'text'
+      const blockedIds = new Set(await store.listBlockedEitherIds(user.id));
+      if (!statusVisibleTo(status, user.id, blockedIds)) throw new HttpError(403, 'This status is not shared with you');
+      await store.addStatusReply(statusId, user.id, text);
+      const snippet = status.question
+        ? `❓ ${String(status.question).slice(0, 120)}`
+        : status.type === 'text'
         ? `"${String(status.text || '').slice(0, 120)}"`
         : `(${status.type} status${status.text ? `: ${String(status.text).slice(0, 80)}` : ''})`;
       const chat = await ensureDm(user.id, status.userId);
