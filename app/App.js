@@ -31,7 +31,7 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 const DARK = {
   bg: '#0B1014', surface: '#13181C', header: '#0B1014', raised: '#1F272A',
   input: '#1F272A', accent: '#00A884', accentDim: '#008069', out: '#005C4B',
-  inc: '#1F272A', text: '#E9EDEF', muted: '#8696A0', divider: 'rgba(134,150,160,0.15)',
+  inc: '#1F272A', text: '#E9EDEF', muted: '#8696A0', divider: 'rgba(134,150,160,0.12)',
   blue: '#53BDEB', danger: '#F15C6D', tick: 'rgba(233,237,239,0.6)',
   chip: 'transparent', chipActive: '#103629', pillNav: '#103629', wallpaper: '#0B1014',
   bright: '#21C063', searchFill: '#23282C', sheet: '#1C2A33',
@@ -69,8 +69,11 @@ function applyPrefs() {
   if (PREFS.wallpaper && PREFS.wallpaper.startsWith('#')) C.wallpaper = PREFS.wallpaper;
   if (typeof makeStyles === 'function') s = makeStyles();
 }
+// Clarity: keep WhatsApp typography scale even if device font size is large.
+Text.defaultProps = { ...(Text.defaultProps || {}), maxFontSizeMultiplier: 1.15 };
+TextInput.defaultProps = { ...(TextInput.defaultProps || {}), maxFontSizeMultiplier: 1.15 };
 const DEVICE_NAME = Platform.OS === 'ios' ? 'iPhone' : Platform.OS === 'android' ? 'Android phone' : 'BeraChat device';
-const APP_VERSION = '1.4.4';
+const APP_VERSION = '1.4.5';
 const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-417bb0b41e6a14';
 const LEGACY_SERVERS = ['https://berachat-beratech.manus.space', 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b'];
 const REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
@@ -217,6 +220,7 @@ function CachedImage({ source, style, resizeMode }) {
       style={style}
       contentFit={resizeMode === 'contain' ? 'contain' : resizeMode === 'stretch' ? 'fill' : 'cover'}
       cachePolicy="memory-disk"
+      allowDownscaling={false}
       recyclingKey={uri || undefined}
       transition={0}
     />
@@ -5380,42 +5384,42 @@ function makeStyles() {
   return StyleSheet.create({
   root: { flex: 1, backgroundColor: C.bg, paddingTop: TOP_INSET },
   mainHeader: {
-    height: 60, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    height: 56, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
     paddingLeft: 16, paddingRight: 6, backgroundColor: C.bg,
   },
-  mainTitle: { color: C.text, fontSize: 22, fontWeight: '700' },
+  mainTitle: { color: C.text, fontSize: 22, fontWeight: '700', letterSpacing: 0 },
   screenHeader: {
     minHeight: 56, flexDirection: 'row', alignItems: 'center',
     paddingLeft: 10, paddingRight: 6, paddingVertical: 6, backgroundColor: C.bg,
   },
-  screenTitle: { color: C.text, fontSize: 19, fontWeight: '600' },
+  screenTitle: { color: C.text, fontSize: 20, fontWeight: '500', letterSpacing: 0 },
   screenSub: { color: C.muted, fontSize: 13 },
   searchPill: {
     height: 47, borderRadius: 24, backgroundColor: C.searchFill, marginVertical: 4,
     flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 8, gap: 10,
   },
-  searchInput: { flex: 1, color: C.text, fontSize: 16, paddingVertical: 0 },
+  searchInput: { flex: 1, color: C.text, fontSize: 16, lineHeight: 21, paddingVertical: 0 },
   chip: {
     height: 32, borderRadius: 16, backgroundColor: 'transparent',
-    borderWidth: 1, borderColor: 'rgba(134,150,160,0.35)',
+    borderWidth: StyleSheet.hairlineWidth, borderColor: 'rgba(134,150,160,0.4)',
     paddingHorizontal: 14, alignItems: 'center', justifyContent: 'center',
   },
   chipActive: { backgroundColor: C.chipActive, borderColor: 'transparent' },
   chipText: { color: C.muted, fontSize: 14, fontWeight: '500' },
   sectionLabel: {
-    color: C.muted, fontSize: 14, fontWeight: '600',
+    color: C.muted, fontSize: 14, fontWeight: '500',
     paddingHorizontal: 16, marginTop: 18, marginBottom: 6,
   },
   row: {
     flexDirection: 'row', alignItems: 'center', minHeight: 72,
     paddingLeft: 12, paddingRight: 14, paddingVertical: 8,
   },
-  rowBody: { flex: 1, marginLeft: 15, justifyContent: 'center', minHeight: 56 },
+  rowBody: { flex: 1, marginLeft: 14, justifyContent: 'center', minHeight: 56 },
   rowDivider: { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: C.divider, paddingBottom: 4 },
   rowTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
-  rowTitle: { color: C.text, fontSize: 17, fontWeight: '500', flexShrink: 1 },
-  rowTime: { color: C.muted, fontSize: 12 },
-  rowPreview: { color: C.muted, fontSize: 14, flexShrink: 1 },
+  rowTitle: { color: C.text, fontSize: 17, fontWeight: '500', lineHeight: 22, letterSpacing: 0, flexShrink: 1 },
+  rowTime: { color: C.muted, fontSize: 12, lineHeight: 16 },
+  rowPreview: { color: C.muted, fontSize: 14, lineHeight: 19, letterSpacing: 0, flexShrink: 1 },
   badge: {
     backgroundColor: C.bright, borderRadius: 10, minWidth: 20, height: 20,
     alignItems: 'center', justifyContent: 'center', paddingHorizontal: 6, marginLeft: 6,
@@ -5445,7 +5449,7 @@ function makeStyles() {
   navPill: {
     width: 64, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center',
   },
-  navLabel: { color: C.text, fontSize: 12 },
+  navLabel: { color: C.text, fontSize: 12, lineHeight: 16 },
   navBadge: {
     position: 'absolute', top: -2, right: 6, backgroundColor: C.bright, borderRadius: 9,
     minWidth: 18, height: 18, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4,
