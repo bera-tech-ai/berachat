@@ -12,7 +12,7 @@
         "android.permission.CAMERA",
         "android.permission.READ_CONTACTS"
       ],
-      "versionCode": 16,
+      "versionCode": 17,
       "softwareKeyboardLayoutMode": "resize"
     },
     "icon": "./assets/icon.png",
@@ -62,6 +62,6 @@
       "resizeMode": "contain"
     },
     "userInterfaceStyle": "dark",
-    "version": "1.5.4"
+    "version": "1.5.5"
   }
 }

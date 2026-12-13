@@ -204,6 +204,11 @@ class MemoryStore {
   }
   async getMembers(chatId) { return this.members.filter((m) => m.chatId === chatId).map((m) => ({ ...m })); }
   async getMemberships(userId) { return this.members.filter((m) => m.userId === userId).map((m) => ({ ...m })); }
+
+  async getChatsByIds(ids) { const m=new Map(); for (const id of ids){const c=this.chats.get(id); if(c)m.set(id,{...c});} return m; }
+  async getMembersForChats(chatIds) { const set=new Set(chatIds); return this.members.filter(m=>set.has(m.chatId)).map(m=>({...m})); }
+  async lastMessagesForChats(chatIds, viewerId=null) { const m=new Map(); for (const id of chatIds){const l=await this.lastMessage(id,viewerId); if(l)m.set(id,l);} return m; }
+  async unreadCountsForChats(userId, memberships) { const m=new Map(); for (const mb of memberships){m.set(mb.chatId, await this.unreadCount(mb.chatId,userId,mb.lastReadAt));} return m; }
   async findDm(userA, userB) {
     for (const chat of this.chats.values()) {
       if (chat.type !== 'dm') continue;
@@ -943,7 +948,9 @@ class PgStore {
       // verification for hosted endpoints that present a valid chain via
       // the system CA bundle anyway.
       ssl: /localhost|127\.0\.0\.1/.test(connectionString) ? false : { rejectUnauthorized: false },
-      max: 5,
+      max: 10,
+      keepAlive: true,
+      idleTimeoutMillis: 60000,
     });
   }
 
@@ -1132,6 +1139,36 @@ class PgStore {
   async getMemberships(userId) {
     const { rows } = await this.q('SELECT * FROM berachat.chat_members WHERE user_id=$1', [userId]);
     return rows.map(mapMember);
+  }
+
+  async getChatsByIds(ids) {
+    if (!ids.length) return new Map();
+    const { rows } = await this.q('SELECT * FROM berachat.chats WHERE id = ANY($1::text[])', [ids]);
+    return new Map(rows.map(r=>[r.id,mapChat(r)]));
+  }
+  async getMembersForChats(chatIds) {
+    if (!chatIds.length) return [];
+    const { rows } = await this.q('SELECT * FROM berachat.chat_members WHERE chat_id = ANY($1::text[]) ORDER BY joined_at',[chatIds]);
+    return rows.map(mapMember);
+  }
+  async lastMessagesForChats(chatIds, viewerId=null) {
+    if (!chatIds.length) return new Map();
+    const { rows } = await this.q(
+      `SELECT DISTINCT ON (chat_id) * FROM berachat.messages
+        WHERE chat_id = ANY($1::text[])
+          AND NOT EXISTS (SELECT 1 FROM berachat.message_hides h WHERE h.message_id=berachat.messages.id AND h.user_id=$2)
+        ORDER BY chat_id, created_at DESC`,[chatIds,viewerId]);
+    return new Map(rows.map(r=>[r.chat_id,mapMessage(r)]));
+  }
+  async unreadCountsForChats(userId, memberships) {
+    if (!memberships.length) return new Map();
+    const { rows } = await this.q(
+      `SELECT m.chat_id, COUNT(msg.id)::int AS n FROM berachat.chat_members m
+        LEFT JOIN berachat.messages msg ON msg.chat_id=m.chat_id AND msg.sender_id<>$1 AND msg.deleted=FALSE
+          AND (m.last_read_at IS NULL OR msg.created_at>m.last_read_at)
+          AND NOT EXISTS (SELECT 1 FROM berachat.message_hides h WHERE h.message_id=msg.id AND h.user_id=$1)
+        WHERE m.user_id=$1 GROUP BY m.chat_id`,[userId]);
+    return new Map(rows.map(r=>[r.chat_id,r.n]));
   }
   async findDm(userA, userB) {
     const { rows } = await this.q(

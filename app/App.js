@@ -5771,20 +5771,30 @@ export default function App() {
 
   useEffect(() => {
     if (!token) return;
-    refreshChats();
+    // One bootstrap request (me + chats + lists) instead of separate calls —
+    // every request pays ~0.5s platform latency, so request count is speed.
     (async () => {
       try {
-        const data = await api.get('/api/me');
-        const user = data.user || data;
-        if (user?.id) setMe(user);
+        const data = await api.get('/api/bootstrap');
+        if (data.me?.id) setMe(data.me);
+        const list = asArray(data, ['chats']);
+        if (list.length) setChats(list);
+        const ai = list.find((c) => c.type === 'dm' && (c.peer?.username === 'beraai'
+          || (c.members || []).some((m) => (m.user || m)?.username === 'beraai')));
+        if (ai?.id) setBeraAiChatId(ai.id);
       } catch (e) {
-        if (/401|unauthor/i.test(e.message)) logout();
+        if (/401|unauthor/i.test(e.message)) { logout(); return; }
+        refreshChats(); // older server without bootstrap
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
-  useEffect(() => { refreshStatus(); }, [refreshStatus]);
+  // Status is cached; refresh it after startup settles, not in the first burst.
+  useEffect(() => {
+    const t = setTimeout(() => refreshStatus(), 3000);
+    return () => clearTimeout(t);
+  }, [refreshStatus]);
 
   // WebSocket: live messages, typing, presence, ticks, status — with reconnect.
   useEffect(() => {

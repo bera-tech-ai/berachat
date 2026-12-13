@@ -86,11 +86,13 @@ async function userForToken(token) {
   }
   const parsed = parseToken(token);
   if (!parsed) return null;
-  const user = await store.getUserById(parsed.userId);
+  const [user, session] = await Promise.all([
+    store.getUserById(parsed.userId),
+    parsed.sessionId ? store.getSession(parsed.sessionId) : Promise.resolve(null),
+  ]);
   if (!user) return null;
   user.sessionId = parsed.sessionId;
   if (parsed.sessionId) {
-    const session = await store.getSession(parsed.sessionId);
     if (!session || session.revoked || session.userId !== user.id) return null;
     // Refresh lastActive at most once a minute to avoid a write per request.
     if (!session.lastActive || Date.now() - new Date(session.lastActive).getTime() > 60000) {
@@ -289,6 +291,7 @@ async function serializeChat(chat, forUserId, { light = false } = {}) {
 /* ------------------------------------------------------------------ */
 let beraAi = null;
 async function ensureBeraAi() {
+  if (beraAi) return beraAi;
   beraAi = await store.getUserByUsername('beraai');
   if (!beraAi) {
     beraAi = await store.createUser({
@@ -305,8 +308,10 @@ async function ensureBeraAi() {
 
 /** Idempotent: every account always has Saved Messages + Bera AI DM.
  *  Backfills accounts created before seeding / on an older server. */
+const seededUsers = new Map(); // userId -> dm chat (seed check once per process)
 async function ensureSeedChats(user) {
   if (!user || user.isSystem || user.isBot) return null;
+  if (seededUsers.has(user.id)) return seededUsers.get(user.id);
   let saved = await store.findSavedChat(user.id);
   if (!saved) {
     saved = await store.createChat({ type: 'saved', name: 'Saved Messages', ownerId: user.id });
@@ -323,6 +328,7 @@ async function ensureSeedChats(user) {
       body: `Karibu BeraChat, ${user.name || user.username}! I'm Bera AI. Message me here any time \u2014 and use Saved Messages to keep notes for yourself.`,
     });
   }
+  seededUsers.set(user.id, dm);
   return dm;
 }
 
@@ -1289,21 +1295,65 @@ async function route(req, res) {
     return sendJson(res, 200, { chat: await serializeChat(dm, user.id) });
   }
 
-  if (method === 'GET' && pathname === '/api/chats') {
-    await ensureSeedChats(user).catch(() => {});
-    const memberships = await store.getMemberships(user.id);
-    const serialized = await Promise.all(memberships.map(async (m) => {
-      const chat = await store.getChat(m.chatId);
-      return chat ? serializeChat(chat, user.id, { light: true }) : null;
-    }));
-    const chats = serialized.filter(Boolean);
-    chats.sort((a, b) => {
-      if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1; // pinned first
-      const at = a.lastMessage ? a.lastMessage.createdAt : a.createdAt;
-      const bt = b.lastMessage ? b.lastMessage.createdAt : b.createdAt;
-      return at < bt ? 1 : at > bt ? -1 : 0;
+
+async function chatListLight(user) {
+  await ensureSeedChats(user).catch(() => {});
+  const memberships = await store.getMemberships(user.id);
+  const chatIds = memberships.map((m) => m.chatId);
+  const [chatsById, allMembers, lastByChat, unreadByChat] = await Promise.all([
+    store.getChatsByIds(chatIds),
+    store.getMembersForChats(chatIds),
+    store.lastMessagesForChats(chatIds, user.id),
+    store.unreadCountsForChats(user.id, memberships),
+  ]);
+  const usersById = await store.getUsersByIds([...new Set(allMembers.map((m) => m.userId))]);
+  const membersByChat = new Map();
+  for (const m of allMembers) {
+    if (!membersByChat.has(m.chatId)) membersByChat.set(m.chatId, []);
+    membersByChat.get(m.chatId).push(m);
+  }
+  const chats = [];
+  for (const mine of memberships) {
+    const chat = chatsById.get(mine.chatId);
+    if (!chat) continue;
+    const memberUsers = (membersByChat.get(chat.id) || []).map((m) => {
+      const pub = publicUser(usersById.get(m.userId), user.id);
+      return pub ? { id: pub.id, username: pub.username, name: pub.name, photoUrl: pub.photoUrl,
+        avatarUrl: pub.avatarUrl, online: pub.online, isSystem: pub.isSystem, role: m.role, joinedAt: m.joinedAt } : null;
+    }).filter(Boolean);
+    const peer = chat.type === 'dm' ? memberUsers.find((u) => u.id !== user.id) || null : null;
+    const last = lastByChat.get(chat.id) || null;
+    chats.push({
+      id: chat.id, type: chat.type,
+      name: chat.type === 'dm' ? (peer ? peer.name : chat.name) : chat.name,
+      description: chat.description || null, ownerId: chat.ownerId || null,
+      peer, members: memberUsers, memberCount: memberUsers.length,
+      archived: !!mine.archived, muted: !!mine.muted, pinned: !!mine.pinned,
+      favourite: !!mine.favourite, communityId: chat.communityId || null,
+      announcement: !!chat.announcement, pinnedMessageId: null,
+      lastReadAt: mine.lastReadAt || null,
+      unreadCount: unreadByChat.get(chat.id) || 0,
+      lastMessage: last ? publicMessage(last) : null,
+      createdAt: chat.createdAt,
     });
-    return sendJson(res, 200, { chats });
+  }
+  chats.sort((a, b) => {
+    if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
+    const at = a.lastMessage ? a.lastMessage.createdAt : a.createdAt;
+    const bt = b.lastMessage ? b.lastMessage.createdAt : b.createdAt;
+    return at < bt ? 1 : at > bt ? -1 : 0;
+  });
+  return chats;
+}
+
+  if (method === 'GET' && pathname === '/api/bootstrap') {
+    const [chats, rawLists] = await Promise.all([chatListLight(user), store.listLists(user.id).catch(() => [])]);
+    const lists = await Promise.all(rawLists.map((l) => serializeList(l, user.id)));
+    return sendJson(res, 200, { me: publicUser(user, user.id), chats, lists });
+  }
+
+  if (method === 'GET' && pathname === '/api/chats') {
+    return sendJson(res, 200, { chats: await chatListLight(user) });
   }
 
   /* ---- read all chats ---- */
@@ -1671,10 +1721,12 @@ async function route(req, res) {
   }
 
   if (method === 'GET' && pathname === '/api/status') {
-    const active = await store.listActiveStatuses();
-    const blockedIds = new Set(await store.listBlockedEitherIds(user.id));
+    const [active, blockedList, mutedList] = await Promise.all([
+      store.listActiveStatuses(), store.listBlockedEitherIds(user.id), store.listStatusMutes(user.id),
+    ]);
+    const blockedIds = new Set(blockedList);
     const visible = active.filter((st) => statusVisibleTo(st, user.id, blockedIds));
-    const mutedIds = new Set(await store.listStatusMutes(user.id));
+    const mutedIds = new Set(mutedList);
     const views = await store.listStatusViewsForStatuses(visible.map((st) => st.id));
     const viewCountBy = new Map();
     const viewedByMe = new Set();
@@ -1692,8 +1744,9 @@ async function route(req, res) {
       }));
     }
     const statuses = [];
+    const ownersById = await store.getUsersByIds([...byUser.keys()]);
     for (const [ownerId, items] of byUser) {
-      const owner = await store.getUserById(ownerId);
+      const owner = ownersById.get(ownerId);
       if (!owner || owner.isSystem) continue;
       items.sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1)); // oldest first (play order)
       statuses.push({ user: statusUser(owner, user.id), items, muted: mutedIds.has(ownerId) });
