@@ -2030,7 +2030,7 @@ heartbeat.unref();
  * stays warm. No-op when PUBLIC_URL is unset (local dev/tests).
  */
 function startKeepalive() {
-  const publicUrl = String(process.env.PUBLIC_URL || (process.env.DATABASE_URL ? 'https://berahost-fbeiqtj7.manus.space/web/site-417bb0b41e6a14' : '')).trim().replace(/\/+$/, '');
+  const publicUrl = String(process.env.PUBLIC_URL || (process.env.DATABASE_URL ? 'https://berahost-fbeiqtj7.manus.space/web/site-3505dbe3f081e4' : '')).trim().replace(/\/+$/, '');
   if (!publicUrl) return null;
   const target = `${publicUrl}/health`;
   const ping = async () => {

@@ -75,9 +75,9 @@ function applyPrefs() {
 Text.defaultProps = { ...(Text.defaultProps || {}), maxFontSizeMultiplier: 1.15 };
 TextInput.defaultProps = { ...(TextInput.defaultProps || {}), maxFontSizeMultiplier: 1.15 };
 const DEVICE_NAME = Platform.OS === 'ios' ? 'iPhone' : Platform.OS === 'android' ? 'Android phone' : 'BeraChat device';
-const APP_VERSION = '1.5.0';
-const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-417bb0b41e6a14';
-const LEGACY_SERVERS = ['https://berachat-beratech.manus.space', 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b'];
+const APP_VERSION = '1.5.1';
+const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-3505dbe3f081e4';
+const LEGACY_SERVERS = ['https://berachat-beratech.manus.space', 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b', 'https://berahost-fbeiqtj7.manus.space/web/site-417bb0b41e6a14'];
 const REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
 const EMOJI_CATS = [
   ['happy-outline', 'Smileys', ['😀','😂','🤣','😊','😍','😘','😎','🤔','😴','😭','😡','🥳','😅','😉','🙂','🙃','😇','🤩','😋','🤨','😐','😬','🥺','😱','🤯','🥰','🥱','😏','😌','🙄','😤','🤗','🫡','🤫','🤭','🫠','😵','🥴','🤠','😈']],
