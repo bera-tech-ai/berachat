@@ -70,7 +70,7 @@ function applyPrefs() {
   if (typeof makeStyles === 'function') s = makeStyles();
 }
 const DEVICE_NAME = Platform.OS === 'ios' ? 'iPhone' : Platform.OS === 'android' ? 'Android phone' : 'BeraChat device';
-const APP_VERSION = '1.4.3';
+const APP_VERSION = '1.4.4';
 const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-417bb0b41e6a14';
 const LEGACY_SERVERS = ['https://berachat-beratech.manus.space', 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b'];
 const REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
@@ -173,7 +173,7 @@ function makeApi(server, token) {
   }
   return {
     get: (p) => req('GET', p), post: (p, b) => req('POST', p, b ?? {}),
-    patch: (p, b) => req('PATCH', p, b), del: (p) => req('DELETE', p),
+    patch: (p, b) => req('PATCH', p, b), put: (p, b) => req('PUT', p, b), del: (p) => req('DELETE', p),
     abs: (url) => (!url ? url : url.startsWith('http') || url.startsWith('file:') ? url : base + (url.startsWith('/') ? url : '/' + url)),
     async upload(uri, mime) {
       // Derive the mime from the file extension when the picker/recorder
@@ -3336,7 +3336,15 @@ function NewChatScreen({ ctx, pop }) {
         });
       });
       if (!entries.length) { setContacts({ onApp: [], invite: [] }); return; }
-      const found = await discoverPhones(api, entries.map((e) => e.phone));
+      // Auto-sync to the BeraChat account (server stores hashed numbers only).
+      let found = [];
+      try {
+        const data = await api.post('/api/contacts/sync', { contacts: entries.slice(0, 2000) });
+        found = asArray(data, ['users']);
+        if (data.newlySynced > 0 && found.length && !silent) {
+          // new contacts detected since last sync
+        }
+      } catch { found = await discoverPhones(api, entries.map((e) => e.phone)); }
       const foundPhones = new Set(found.map((u) => String(u.phone || '').replace(/\D/g, '').slice(-9)));
       const seen = new Set();
       setContacts({
@@ -3460,8 +3468,11 @@ function NewChatScreen({ ctx, pop }) {
       <Modal visible={menu} transparent animationType="fade" onRequestClose={() => setMenu(false)}>
         <Pressable style={{ flex: 1 }} onPress={() => setMenu(false)}>
           <View style={{ position: 'absolute', top: 52, right: 8, width: 220, backgroundColor: C.surface, borderRadius: 12, paddingVertical: 8, elevation: 8 }}>
-            {[['Refresh contacts', () => syncContacts(false)], ['Find by phone numbers', () => push({ name: 'contacts' })],
-              ['New broadcast', () => push({ name: 'newBroadcast' })], ['New channel', () => push({ name: 'newChannel' })]]
+            {[['Contact settings', () => push({ name: 'contactSettings' })],
+              ['Invite a friend', () => Share.share({ message: 'Chat with me on BeraChat! Download it and find me there.' })],
+              ['Contacts', () => syncContacts(false)],
+              ['Refresh', () => syncContacts(false)],
+              ['Help', () => push({ name: 'help' })]]
               .map(([label, fn]) => (
                 <Pressable key={label} style={{ height: 48, justifyContent: 'center', paddingHorizontal: 18 }}
                   onPress={() => { setMenu(false); fn(); }}>
@@ -3472,6 +3483,75 @@ function NewChatScreen({ ctx, pop }) {
         </Pressable>
       </Modal>
     </View>
+  );
+}
+
+function ContactSettingsScreen({ ctx, pop }) {
+  const { api, push } = ctx;
+  const [saveContacts, setSaveContacts] = useState(true);
+  const [blocked, setBlocked] = useState([]);
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    (async () => {
+      try {
+        const data = await api.get('/api/contacts/settings');
+        setSaveContacts(data.settings ? !!data.settings.saveContacts : true);
+        setBlocked(asArray(data, ['blocked']));
+      } catch { /* keep defaults */ } finally { setLoaded(true); }
+    })();
+  }, [api]);
+  async function toggle(v) {
+    setSaveContacts(v);
+    try { await api.put('/api/contacts/settings', { saveContacts: v }); }
+    catch (e) { setSaveContacts(!v); Alert.alert('BeraChat', e.message); }
+  }
+  async function unblock(u) {
+    try {
+      await api.post(`/api/users/${u.id}/block`, { blocked: false });
+      setBlocked((b) => b.filter((x) => x.id !== u.id));
+    } catch (e) { Alert.alert('BeraChat', e.message); }
+  }
+  return (
+    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 40 }}>
+      <ScreenHeader title="Contact settings" onBack={pop} />
+      <Text style={{ color: C.muted, fontSize: 14, fontWeight: '500', paddingHorizontal: 20, marginTop: 14 }}>Blocked accounts</Text>
+      {!loaded ? <ActivityIndicator color={C.bright} style={{ marginTop: 14 }} />
+        : blocked.length ? blocked.map((u) => (
+          <Pressable key={String(u.id)} style={s.row} onPress={() => Alert.alert('BeraChat', `Unblock ${u.name || u.username}?`, [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Unblock', onPress: () => unblock(u) },
+          ])}>
+            <Avatar name={u.name || u.username} size={49} uri={api.abs(userAvatar(u))} />
+            <View style={s.rowBody}>
+              <Text style={s.rowTitle} numberOfLines={1}>{u.name || u.username}</Text>
+              <Text style={s.rowPreview} numberOfLines={1}>Tap to unblock</Text>
+            </View>
+          </Pressable>
+        )) : <Text style={{ color: C.muted, fontSize: 15, paddingHorizontal: 20, marginTop: 8 }}>None</Text>}
+
+      <View style={{ height: 1, backgroundColor: C.divider, marginHorizontal: 20, marginTop: 24 }} />
+      <Text style={{ color: C.muted, fontSize: 14, fontWeight: '500', paddingHorizontal: 20, marginTop: 18 }}>BeraChat contacts</Text>
+      <View style={{ flexDirection: 'row', alignItems: 'flex-start', paddingHorizontal: 20, marginTop: 10 }}>
+        <View style={{ flex: 1, paddingRight: 16 }}>
+          <Text style={{ color: C.text, fontSize: 16 }}>Save contacts to BeraChat</Text>
+          <Text style={{ color: C.muted, fontSize: 14, lineHeight: 20, marginTop: 4 }}>
+            Contacts are saved to your BeraChat account so you can see who is on BeraChat on any device.
+            Only a hashed form of each number is stored. Turn this off to delete saved contacts from your account.
+          </Text>
+        </View>
+        <Switch value={saveContacts} onValueChange={toggle}
+          trackColor={{ false: C.raised, true: C.bright }} thumbColor={saveContacts ? '#0B1014' : C.muted} />
+      </View>
+      <Pressable style={[s.row, { marginTop: 18 }]} onPress={() => push({ name: 'newChat' })}>
+        <View style={{ width: 49, height: 49, borderRadius: 25, backgroundColor: C.raised, alignItems: 'center', justifyContent: 'center' }}>
+          <Ionicons name="sync" size={22} color={C.bright} />
+        </View>
+        <View style={s.rowBody}>
+          <Text style={s.rowTitle}>Refresh contacts</Text>
+          <Text style={s.rowPreview}>Sync your phone book again</Text>
+        </View>
+      </Pressable>
+    </ScrollView>
   );
 }
 
@@ -5217,6 +5297,8 @@ export default function App() {
           <InfoScreen ctx={ctx} pop={pop} chat={top.chat} />
         ) : top.name === 'newChat' ? (
           <NewChatScreen ctx={ctx} pop={pop} />
+        ) : top.name === 'contactSettings' ? (
+          <ContactSettingsScreen ctx={ctx} pop={pop} />
         ) : top.name === 'newContact' ? (
           <NewContactScreen ctx={ctx} pop={pop} />
         ) : top.name === 'contacts' ? (

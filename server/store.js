@@ -77,6 +77,8 @@ class MemoryStore {
     this.callLinks = new Map();
     this.callLogs = new Map();
     this.lists = new Map();
+    this.contactSync = new Map(); // userId -> Map(hash -> {name,updatedAt})
+    this.contactSettings = new Map(); // userId -> {saveContacts}
   }
 
   async init() {}
@@ -103,6 +105,25 @@ class MemoryStore {
   async findUsersByPhones(phones) {
     const set = new Set(phones);
     return [...this.users.values()].filter((u) => u.phone && set.has(u.phone)).map((u) => ({ ...u }));
+  }
+  async syncContacts(userId, entries) {
+    if (!this.contactSync.has(userId)) this.contactSync.set(userId, new Map());
+    const m = this.contactSync.get(userId);
+    let added = 0;
+    for (const e of entries) { if (!m.has(e.hash)) added++; m.set(e.hash, { name: e.name || '', updatedAt: nowIso() }); }
+    return { total: m.size, added };
+  }
+  async getContactSettings(userId) {
+    return this.contactSettings.get(userId) || { saveContacts: true };
+  }
+  async setContactSettings(userId, settings) {
+    const next = { ...(await this.getContactSettings(userId)), ...settings };
+    this.contactSettings.set(userId, next);
+    if (!next.saveContacts) this.contactSync.delete(userId);
+    return next;
+  }
+  async listBlocked(userId) {
+    return this.blocks.filter((b) => b.blockerId === userId).map((b) => b.blockedId);
   }
   async searchUsers(q, excludeId) {
     const needle = q.toLowerCase();
@@ -653,6 +674,17 @@ ALTER TABLE berachat.chats ADD COLUMN IF NOT EXISTS community_id TEXT REFERENCES
 ALTER TABLE berachat.chats ADD COLUMN IF NOT EXISTS announcement BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS berachat_chats_community_idx
   ON berachat.chats (community_id, created_at);
+CREATE TABLE IF NOT EXISTS berachat.contact_sync (
+  user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  phone_hash TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, phone_hash)
+);
+CREATE TABLE IF NOT EXISTS berachat.contact_settings (
+  user_id TEXT PRIMARY KEY REFERENCES berachat.users(id) ON DELETE CASCADE,
+  save_contacts BOOLEAN NOT NULL DEFAULT TRUE
+);
 CREATE TABLE IF NOT EXISTS berachat.sessions (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
@@ -850,6 +882,38 @@ class PgStore {
     if (!phones.length) return [];
     const { rows } = await this.q('SELECT * FROM berachat.users WHERE phone = ANY($1)', [phones]);
     return rows.map(mapUser);
+  }
+  async syncContacts(userId, entries) {
+    let added = 0;
+    for (const e of entries) {
+      const { rows } = await this.q(
+        `INSERT INTO berachat.contact_sync (user_id, phone_hash, name) VALUES ($1,$2,$3)
+         ON CONFLICT (user_id, phone_hash) DO UPDATE SET name=$3, updated_at=now()
+         RETURNING (xmax = 0) AS inserted`,
+        [userId, e.hash, e.name || '']
+      );
+      if (rows[0] && rows[0].inserted) added++;
+    }
+    const { rows } = await this.q('SELECT COUNT(*)::int AS n FROM berachat.contact_sync WHERE user_id=$1', [userId]);
+    return { total: rows[0].n, added };
+  }
+  async getContactSettings(userId) {
+    const { rows } = await this.q('SELECT save_contacts FROM berachat.contact_settings WHERE user_id=$1', [userId]);
+    return { saveContacts: rows[0] ? !!rows[0].save_contacts : true };
+  }
+  async setContactSettings(userId, settings) {
+    const next = { ...(await this.getContactSettings(userId)), ...settings };
+    await this.q(
+      `INSERT INTO berachat.contact_settings (user_id, save_contacts) VALUES ($1,$2)
+       ON CONFLICT (user_id) DO UPDATE SET save_contacts=$2`,
+      [userId, !!next.saveContacts]
+    );
+    if (!next.saveContacts) await this.q('DELETE FROM berachat.contact_sync WHERE user_id=$1', [userId]);
+    return next;
+  }
+  async listBlocked(userId) {
+    const { rows } = await this.q('SELECT blocked_id FROM berachat.blocks WHERE blocker_id=$1', [userId]);
+    return rows.map((r) => r.blocked_id);
   }
   async searchUsers(q, excludeId) {
     const like = `%${q.replace(/[%_\\]/g, '\\$&')}%`;

@@ -1149,6 +1149,40 @@ async function route(req, res) {
     return sendJson(res, 200, { users: found.filter((u) => u.id !== user.id).map((u) => publicUser(u, user.id)) });
   }
 
+  if (method === 'GET' && pathname === '/api/contacts/settings') {
+    const settings = await store.getContactSettings(user.id);
+    const blockedIds = await store.listBlocked(user.id);
+    const blocked = [];
+    for (const id of blockedIds) { const u = await store.getUserById(id); if (u) blocked.push(publicUser(u, user.id)); }
+    return sendJson(res, 200, { settings, blocked });
+  }
+  if (method === 'PUT' && pathname === '/api/contacts/settings') {
+    const body = await readJson(req);
+    const settings = await store.setContactSettings(user.id, { saveContacts: !!body.saveContacts });
+    return sendJson(res, 200, { settings });
+  }
+  if (method === 'POST' && pathname === '/api/contacts/sync') {
+    const body = await readJson(req);
+    const entries = (Array.isArray(body.contacts) ? body.contacts : [])
+      .map((c) => ({ name: String(c.name || '').slice(0, 80), phone: normalizePhone(c.phone) }))
+      .filter((c) => c.phone && c.phone.length >= 7)
+      .slice(0, 2000);
+    const settings = await store.getContactSettings(user.id);
+    let sync = { total: 0, added: 0 };
+    if (settings.saveContacts) {
+      // Store only a hash of each number, never the number itself.
+      sync = await store.syncContacts(user.id, entries.map((c) => ({
+        name: c.name,
+        hash: crypto.createHash('sha256').update(c.phone).digest('hex'),
+      })));
+    }
+    const found = await store.findUsersByPhones([...new Set(entries.map((c) => c.phone))]);
+    return sendJson(res, 200, {
+      users: found.filter((u) => u.id !== user.id).map((u) => publicUser(u, user.id)),
+      synced: sync.total, newlySynced: sync.added, saveContacts: settings.saveContacts,
+    });
+  }
+
   if (method === 'GET' && pathname === '/api/users/search') {
     const q = String(url.searchParams.get('q') || '').trim();
     if (!q) return sendJson(res, 200, { users: [] });

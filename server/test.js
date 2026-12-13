@@ -698,6 +698,13 @@ async function main() {
     check('bera-ai/open returns AI DM', aiOpen.status === 200 && aiOpen.json.chat.peer.username === 'beraai', JSON.stringify(aiOpen.json));
     const aiOpen2 = await api('POST', '/api/bera-ai/open', { token: aTok, body: {} });
     check('bera-ai/open idempotent (same DM)', aiOpen2.json.chat.id === aiOpen.json.chat.id);
+    const sync1 = await api('POST', '/api/contacts/sync', { token: aTok, body: { contacts: [{ name: 'Bob', phone: '+254700000002' }, { name: 'Nobody', phone: '+254799999999' }] } });
+    check('contacts sync stores hashed + matches', sync1.status === 200 && sync1.json.synced >= 2, JSON.stringify(sync1.json));
+    const cSettings = await api('GET', '/api/contacts/settings', { token: aTok });
+    check('contact settings default save on + blocked list', cSettings.status === 200 && cSettings.json.settings.saveContacts === true && Array.isArray(cSettings.json.blocked));
+    const cOff = await api('PUT', '/api/contacts/settings', { token: aTok, body: { saveContacts: false } });
+    check('contact settings toggle off', cOff.json.settings.saveContacts === false);
+    await api('PUT', '/api/contacts/settings', { token: aTok, body: { saveContacts: true } });
     // Legacy token (no sid) still valid — hand-signed with the test secret.
     const legacyHeader = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
     const legacyPayload = Buffer.from(JSON.stringify({
