@@ -881,8 +881,18 @@ async function dispatchBotWebhooks(chat, message, senderId) {
   } catch { /* webhooks never break message delivery */ }
 }
 
-async function createAndBroadcastMessage(chat, sender, { type, body, mediaUrl, replyToId }) {
+async function createAndBroadcastMessage(chat, sender, { type, body, mediaUrl, replyToId, clientMsgId }) {
+  // Idempotent send: offline outbox retries reuse clientMsgId as the
+  // message id, so a retry after a lost response never duplicates.
+  if (clientMsgId && /^[A-Za-z0-9-]{8,80}$/.test(String(clientMsgId))) {
+    const existing = await store.getMessage(String(clientMsgId));
+    if (existing && existing.chatId === chat.id && existing.senderId === sender.id) {
+      const [serialized] = await serializeMessages([existing], sender.id);
+      return serialized;
+    }
+  }
   const msg = await store.createMessage({
+    id: clientMsgId && /^[A-Za-z0-9-]{8,80}$/.test(String(clientMsgId)) ? String(clientMsgId) : undefined,
     chatId: chat.id, senderId: sender.id, type, body, mediaUrl, replyToId,
   });
   await store.setMemberState(chat.id, sender.id, { lastReadAt: msg.createdAt });
@@ -1814,7 +1824,7 @@ async function route(req, res) {
         const original = await store.getMessage(body.replyToId);
         if (original && original.chatId === chatId) replyToId = original.id;
       }
-      const serialized = await createAndBroadcastMessage(chat, user, { type, body: text, mediaUrl, replyToId });
+      const serialized = await createAndBroadcastMessage(chat, user, { type, body: text, mediaUrl, replyToId, clientMsgId: body.clientMsgId });
       // Bera AI auto-reply (async, never blocks the sender).
       const stored = await store.getMessage(serialized.id);
       maybeBeraAiReply(chat, stored, user).catch(() => {});
@@ -2035,9 +2045,9 @@ function startKeepalive() {
       console.error('Keepalive ping failed:', err && err.name);
     }
   };
-  const timer = setInterval(ping, 4 * 60 * 1000);
+  const timer = setInterval(ping, 2 * 60 * 1000);
   timer.unref();
-  console.log('Keepalive self-ping enabled (every 4 min via PUBLIC_URL)');
+  console.log('Keepalive self-ping enabled (every 2 min via PUBLIC_URL)');
   return timer;
 }
 

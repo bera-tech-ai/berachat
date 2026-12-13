@@ -26,6 +26,8 @@ import QRCode from 'react-native-qrcode-svg';
 import Svg, { Circle, Defs, LinearGradient as SvgGradient, Stop } from 'react-native-svg';
 import { Image as ExpoImage } from 'expo-image';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import NetInfo from '@react-native-community/netinfo';
+import { isNetworkError, backoffDelay, mergeMessages, enqueueOutbox, localId } from './offline';
 
 /* ---------------- palette (dark green) ---------------- */
 const DARK = {
@@ -73,7 +75,7 @@ function applyPrefs() {
 Text.defaultProps = { ...(Text.defaultProps || {}), maxFontSizeMultiplier: 1.15 };
 TextInput.defaultProps = { ...(TextInput.defaultProps || {}), maxFontSizeMultiplier: 1.15 };
 const DEVICE_NAME = Platform.OS === 'ios' ? 'iPhone' : Platform.OS === 'android' ? 'Android phone' : 'BeraChat device';
-const APP_VERSION = '1.4.5';
+const APP_VERSION = '1.5.0';
 const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-417bb0b41e6a14';
 const LEGACY_SERVERS = ['https://berachat-beratech.manus.space', 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b'];
 const REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
@@ -164,14 +166,37 @@ const nameColor = (name) => {
 /* ---------------- API ---------------- */
 function makeApi(server, token) {
   const base = trimSlash(server);
-  async function req(method, path, body) {
-    const res = await fetch(base + path, {
-      method,
-      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
+  async function req(method, path, body, attempt = 0) {
+    let res;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      try {
+        res = await fetch(base + path, {
+          method, signal: controller.signal,
+          headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+      } finally { clearTimeout(timer); }
+    } catch (e) {
+      // Connectivity failure: retry reads with backoff, then surface a
+      // flagged network error so callers stay silent instead of popup.
+      if (method === 'GET' && attempt < 2) {
+        await new Promise((r) => setTimeout(r, backoffDelay(attempt, 600, 4000)));
+        return req(method, path, body, attempt + 1);
+      }
+      const err = new Error('Network request failed'); err.network = true; throw err;
+    }
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || data.message || `Request failed (${res.status})`);
+    if (!res.ok) {
+      if ([502, 503, 504].includes(res.status) && method === 'GET' && attempt < 2) {
+        await new Promise((r) => setTimeout(r, backoffDelay(attempt, 600, 4000)));
+        return req(method, path, body, attempt + 1);
+      }
+      const err = new Error(data.error || data.message || `Request failed (${res.status})`);
+      if ([502, 503, 504].includes(res.status)) err.network = true;
+      throw err;
+    }
     return data;
   }
   return {
@@ -197,16 +222,29 @@ function makeApi(server, token) {
       const finalMime = usable || byExt[ext] || 'application/octet-stream';
       const finalExt = ext || Object.keys(byExt).find((k) => byExt[k] === finalMime) || '';
       const blob = await (await fetch(uri)).blob();
-      const res = await fetch(base + '/api/upload' + (finalExt ? `?ext=${encodeURIComponent(finalExt)}` : ''), {
-        method: 'POST',
-        headers: { 'Content-Type': finalMime, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-        body: blob,
-      });
+      let res;
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 60000);
+        try {
+          res = await fetch(base + '/api/upload' + (finalExt ? `?ext=${encodeURIComponent(finalExt)}` : ''), {
+            method: 'POST', signal: controller.signal,
+            headers: { 'Content-Type': finalMime, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+            body: blob,
+          });
+        } finally { clearTimeout(timer); }
+      } catch { const err = new Error('Network request failed'); err.network = true; throw err; }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !(data.url || data.mediaUrl)) throw new Error(data.error || `Upload failed (${res.status})`);
       return data.url || data.mediaUrl;
     },
   };
+}
+
+/* Connectivity failures never popup — banner + silent retry instead. */
+function alertError(e) {
+  if (isNetworkError(e)) return;
+  Alert.alert('BeraChat', e?.message || 'Something went wrong.');
 }
 
 /* ---------------- shared UI ---------------- */
@@ -395,6 +433,10 @@ function Fab({ icon, lib, onPress, secondary }) {
 }
 
 function Ticks({ status, size = 16 }) {
+  if (status === 'pending' || status === 'queued') {
+    return <Ionicons name="time-outline" size={size} color={C.tick} />;
+  }
+  if (status === 'failed') return <Ionicons name="alert-circle" size={size} color={C.danger} />;
   const color = status === 'read' ? C.blue : C.tick;
   return <Ionicons name={status === 'sent' ? 'checkmark' : 'checkmark-done'} size={size} color={color} />;
 }
@@ -460,7 +502,7 @@ function AuthScreen({ server, setServer, onAuthed, onCancel }) {
         : await api.post('/api/login', { username: username.trim(), password, deviceName: DEVICE_NAME });
       if (!data.token) throw new Error('Server did not return a token.');
       onAuthed(data.token, data.user || null);
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    } catch (e) { Alert.alert('BeraChat', isNetworkError(e) ? 'No connection right now. Try again when you are back online.' : e.message); } finally { setBusy(false); }
   }
 
   return (
@@ -586,15 +628,21 @@ function ChatsTab({ ctx }) {
   async function openBeraAI() {
     const existing = chats.find((c) => isBeraAiChat(c, me));
     if (existing) { openChat(existing); return; }
-    // Server seeds Bera AI for every account and returns the DM (idempotent).
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const data = await api.post('/api/bera-ai/open');
+    // Offline-first: open the cached/synthetic Bera AI chat immediately.
+    // Messages typed there queue in the outbox and send on reconnect;
+    // the server DM id is resolved during outbox flush. No popup, ever.
+    const cachedId = ctx.beraAiChatId;
+    openChat({
+      id: cachedId || 'bera-ai-local', type: 'dm', name: 'Bera AI',
+      peer: { id: 'beraai', username: 'beraai', name: 'Bera AI' },
+      members: [{ user: me }, { user: { id: 'beraai', username: 'beraai', name: 'Bera AI' } }],
+    });
+    if (ctx.online) {
+      api.post('/api/bera-ai/open').then((data) => {
         const chat = data.chat || data;
-        if (chat && chat.id) { ctx.refreshChats && ctx.refreshChats(); openChat(chat); return; }
-      } catch { /* retry: host proxy drops occasionally */ }
+        if (chat?.id) { ctx.setBeraAiChatId?.(chat.id); ctx.refreshChats?.(); }
+      }).catch(() => {});
     }
-    Alert.alert('BeraChat', 'Could not reach Bera AI right now. Check your connection and try again.');
   }
 
 
@@ -945,11 +993,8 @@ function StatusViewer({ ctx, group, isMine, onClose }) {
   async function sendReply(text) {
     const body = (text ?? reply).trim();
     if (!body) return;
-    try {
-      await api.post(`/api/status/${item.id}/reply`, { text: body });
-      setReply('');
-      Alert.alert('BeraChat', 'Reply sent.');
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    ctx.queueMessage({ id: localId(), kind: 'statusReply', statusId: item.id, ownerId: me.id, payload: { text: body } });
+    setReply('');
   }
   async function showViewers() {
     setPaused(true);
@@ -1019,7 +1064,7 @@ function StatusViewer({ ctx, group, isMine, onClose }) {
                     text: 'Delete', style: 'destructive',
                     onPress: async () => {
                       try { await api.del(`/api/status/${item.id}`); ctx.refreshStatus(); onClose(); }
-                      catch (e) { Alert.alert('BeraChat', e.message); }
+                      catch (e) { alertError(e); }
                     },
                   },
                 ]);
@@ -1113,24 +1158,25 @@ function PostStatusScreen({ ctx, pop, initial }) {
       if (res.canceled || !res.assets?.length) return;
       const a = res.assets[0];
       setMedia({ uri: a.uri, mime: a.mimeType || (a.type === 'video' ? 'video/mp4' : 'image/jpeg'), type: a.type === 'video' ? 'video' : 'image' });
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
 
   async function post() {
     if (!media && !text.trim()) return Alert.alert('BeraChat', 'Write something or add a photo/video.');
-    setBusy(true);
-    try {
-      let payload;
-      if (media) {
-        const url = await api.upload(media.uri, media.mime);
-        payload = { type: media.type, mediaUrl: url, caption: caption.trim() || undefined, body: caption.trim() || undefined };
-      } else {
-        payload = { type: 'text', body: text.trim(), text: text.trim(), bgColor: color, backgroundColor: color };
-      }
-      await api.post('/api/status', payload);
-      await ctx.refreshStatus();
-      pop();
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    // Queue through the outbox: posts instantly online, waits offline.
+    if (media) {
+      ctx.queueMessage({
+        id: localId(), kind: 'status', ownerId: ctx.me.id,
+        payload: { type: media.type, caption: caption.trim() || undefined, body: caption.trim() || undefined },
+        localUri: media.uri, mime: media.mime,
+      });
+    } else {
+      ctx.queueMessage({
+        id: localId(), kind: 'status', ownerId: ctx.me.id,
+        payload: { type: 'text', body: text.trim(), text: text.trim(), bgColor: color, backgroundColor: color },
+      });
+    }
+    pop();
   }
 
   return (
@@ -1196,7 +1242,7 @@ function UpdatesTab({ ctx }) {
   const viewed = groups.filter((g) => g.viewed);
   const channels = chats.filter((c) => c.type === 'channel');
 
-  useEffect(() => { const t = setTimeout(refreshStatus, 2500); return () => clearTimeout(t); }, [token]); // deferred: chats first
+  useEffect(() => { refreshStatus(); }, []); // statusData is cached; refresh silently
 
   const statusRow = (g) => (
     <Pressable key={String(uid(g.user))} style={s.row}
@@ -1281,7 +1327,7 @@ function UpdatesTab({ ctx }) {
       <MenuModal visible={menu} onClose={() => setMenu(false)} items={[
         { label: 'Status privacy', onPress: () => push({ name: 'privacy' }) },
         { label: 'Create channel', onPress: () => push({ name: 'newChannel' }) },
-        { label: 'Settings', onPress: () => ctx.setTab('you') },
+        { label: 'Settings', onPress: () => push({ name: 'you' }) },
       ]} />
       {viewer && (
         <StatusViewer ctx={ctx} group={viewer.group} isMine={viewer.isMine}
@@ -1317,7 +1363,7 @@ function ExploreChannelsScreen({ ctx, pop }) {
       const data = await api.post(`/api/chats/${channel.id}/join`);
       await ctx.refreshChats();
       openChat(data.chat || channel);
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
 
   const others = (found || []).filter((c) => !mineIds.has(String(c.id)));
@@ -1386,7 +1432,7 @@ function CommunitiesTab({ ctx }) {
       await api.post(`/api/communities/${c.id}/join`);
       await load();
       push({ name: 'community', community: c });
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
 
   const communityRow = (c, isMine) => (
@@ -1443,7 +1489,7 @@ function CommunitiesTab({ ctx }) {
         { label: 'New community', onPress: () => push({ name: 'newCommunity' }) },
         { label: 'New group', onPress: () => push({ name: 'newGroup' }) },
         { label: 'Broadcasts', onPress: () => push({ name: 'broadcasts' }) },
-        { label: 'Settings', onPress: () => ctx.setTab('you') },
+        { label: 'Settings', onPress: () => push({ name: 'you' }) },
       ]} />
     </View>
   );
@@ -1463,7 +1509,7 @@ function NewCommunityScreen({ ctx, pop }) {
       ctx.refreshChats();
       pop();
       if (community?.id) push({ name: 'community', community });
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    } catch (e) { alertError(e); } finally { setBusy(false); }
   }
   return (
     <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled">
@@ -1516,7 +1562,7 @@ function CommunityDetailScreen({ ctx, pop, community: initial }) {
   async function join() {
     setBusy(true);
     try { await api.post(`/api/communities/${community.id}/join`); await load(); ctx.refreshChats(); }
-    catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    catch (e) { alertError(e); } finally { setBusy(false); }
   }
   async function addGroup(payload) {
     setBusy(true);
@@ -1524,7 +1570,7 @@ function CommunityDetailScreen({ ctx, pop, community: initial }) {
       await api.post(`/api/communities/${community.id}/groups`, payload);
       setAdding(null); setNewGroupName('');
       await load(); ctx.refreshChats();
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    } catch (e) { alertError(e); } finally { setBusy(false); }
   }
   const groupRow = (g, label) => {
     const chat = chats.find((c) => String(c.id) === String(g.id)) || g;
@@ -1646,7 +1692,7 @@ function BroadcastsScreen({ ctx, pop }) {
                 text: 'Delete', style: 'destructive',
                 onPress: async () => {
                   try { await api.del(`/api/broadcasts/${b.id}`); load(); }
-                  catch (e) { Alert.alert('BeraChat', e.message); }
+                  catch (e) { alertError(e); }
                 },
               },
             ])}>
@@ -1684,7 +1730,7 @@ function BroadcastScreen({ ctx, pop, broadcast }) {
       setSent((prev) => [...prev, { id: Date.now(), body, createdAt: new Date().toISOString() }]);
       setText('');
       ctx.refreshChats();
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    } catch (e) { alertError(e); } finally { setBusy(false); }
   }
 
   return (
@@ -1751,7 +1797,7 @@ function CallsTab({ ctx }) {
       const url = data.url || (data.code ? `berachat://call/${data.code}` : null);
       if (!url) throw new Error('Server did not return a call link.');
       setLink({ ...data, url, type });
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
   function chooseLinkType() {
     Alert.alert('Create call link', 'Anyone with the link can join once calling launches.', [
@@ -1860,7 +1906,7 @@ function CallsTab({ ctx }) {
       <Fab icon="call" onPress={chooseLinkType} />
       <MenuModal visible={menu} onClose={() => setMenu(false)} items={[
         { label: 'Create call link', onPress: chooseLinkType },
-        { label: 'Settings', onPress: () => ctx.setTab('you') },
+        { label: 'Settings', onPress: () => push({ name: 'you' }) },
       ]} />
     </View>
   );
@@ -1894,7 +1940,7 @@ function YouTab({ ctx }) {
     try {
       const data = await api.patch('/api/me', { statusText: value });
       ctx.setMe(data.user || { ...me, statusText: value });
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
 
   const rows = [
@@ -2053,7 +2099,7 @@ function EditProfileScreen({ ctx, pop }) {
       const user = data.user || { ...me, photoUrl: url, avatarUrl: url };
       setMe(user);
       setAvatarUri(api.abs(url));
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    } catch (e) { alertError(e); } finally { setBusy(false); }
   }
 
   async function save() {
@@ -2070,7 +2116,7 @@ function EditProfileScreen({ ctx, pop }) {
       setMe(data.user || { ...me, ...payload });
       Alert.alert('BeraChat', 'Profile saved.');
       pop();
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    } catch (e) { alertError(e); } finally { setBusy(false); }
   }
 
   const fieldRow = (icon, label, value, setValue, props = {}, hint) => (
@@ -2411,7 +2457,7 @@ function ListsScreen({ ctx, pop }) {
       await api.post('/api/lists', { name: name.trim(), chatIds: Object.keys(picked) });
       setCreating(false); setName(''); setPicked({});
       load();
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
   function remove(l) {
     Alert.alert('BeraChat', `Delete list “${l.name}”? Your chats stay — only the list goes.`, [
@@ -2420,7 +2466,7 @@ function ListsScreen({ ctx, pop }) {
         text: 'Delete', style: 'destructive',
         onPress: async () => {
           try { await api.del(`/api/lists/${l.id}`); setOpenList(null); load(); }
-          catch (e) { Alert.alert('BeraChat', e.message); }
+          catch (e) { alertError(e); }
         },
       },
     ]);
@@ -2566,12 +2612,12 @@ function EventsScreen({ ctx, pop }) {
       setCreating(false);
       setForm({ title: '', description: '', location: '', date: '' });
       load();
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    } catch (e) { alertError(e); } finally { setBusy(false); }
   }
   async function rsvp(event, status) {
     setEvents((prev) => (prev || []).map((e) => (String(e.id) === String(event.id) ? { ...e, myRsvp: status, rsvp: status } : e)));
     try { await api.post(`/api/events/${event.id}/rsvp`, { status }); load(); }
-    catch (e) { Alert.alert('BeraChat', e.message); load(); }
+    catch (e) { alertError(e); load(); }
   }
 
   return (
@@ -2806,7 +2852,7 @@ function BotsScreen({ ctx, pop }) {
 
   const load = useCallback(async () => {
     try { setBots((await api.get('/api/bots')).bots || []); }
-    catch (e) { Alert.alert('BeraChat', e.message); }
+    catch (e) { alertError(e); }
   }, [api]);
   useEffect(() => { load(); }, [load]);
 
@@ -2820,7 +2866,7 @@ function BotsScreen({ ctx, pop }) {
       setCreating(false); setName(''); setUsername(''); setAbout('');
       setFreshToken({ bot: data.bot, token: data.token });
       load();
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    } catch (e) { alertError(e); } finally { setBusy(false); }
   }
 
   function botActions(bot) {
@@ -2835,7 +2881,7 @@ function BotsScreen({ ctx, pop }) {
                 try {
                   const data = await api.post(`/api/bots/${bot.id}/rotate-token`, {});
                   setFreshToken({ bot: data.bot, token: data.token }); load();
-                } catch (e) { Alert.alert('BeraChat', e.message); }
+                } catch (e) { alertError(e); }
               },
             },
           ]),
@@ -2847,7 +2893,7 @@ function BotsScreen({ ctx, pop }) {
           {
             text: 'Revoke', style: 'destructive', onPress: async () => {
               try { await api.del(`/api/bots/${bot.id}`); load(); }
-              catch (e) { Alert.alert('BeraChat', e.message); }
+              catch (e) { alertError(e); }
             },
           },
         ]),
@@ -2956,7 +3002,7 @@ function LinkedDevicesScreen({ ctx, pop }) {
       const data = await api.post('/api/devices/pair-code');
       if (!data.code) throw new Error('Server did not return a pairing code.');
       setPairCode(data);
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    } catch (e) { alertError(e); } finally { setBusy(false); }
   }
   async function linkThisDevice() {
     const code = enterCode.trim();
@@ -2968,7 +3014,7 @@ function LinkedDevicesScreen({ ctx, pop }) {
       setEnterCode(''); setLinkOpen(false);
       ctx.onAuthed(data.token, data.user || null);
       Alert.alert('BeraChat', 'This device is now linked.');
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    } catch (e) { alertError(e); } finally { setBusy(false); }
   }
   async function saveRename() {
     const name = rename.trim();
@@ -2977,7 +3023,7 @@ function LinkedDevicesScreen({ ctx, pop }) {
     try {
       await api.patch(`/api/devices/${selected.id}`, { name });
       setSelected(null); load();
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    } catch (e) { alertError(e); } finally { setBusy(false); }
   }
   function logOutDevice(d) {
     Alert.alert('Log out this device?', `“${d.name || 'Device'}” will be signed out of your account and will need to sign in again.`, [
@@ -2990,7 +3036,7 @@ function LinkedDevicesScreen({ ctx, pop }) {
             setSelected(null);
             if (data.current || d.current || d.isCurrent) { ctx.logout && ctx.logout(); return; }
             load();
-          } catch (e) { Alert.alert('BeraChat', e.message); }
+          } catch (e) { alertError(e); }
         },
       },
     ]);
@@ -3219,7 +3265,7 @@ function ScanQrScreen({ ctx, pop }) {
       openChat(data.chat || data);
     } catch (e) {
       handled.current = false;
-      Alert.alert('BeraChat', e.message);
+      alertError(e);
     } finally { setBusy(false); }
   }
 
@@ -3313,13 +3359,13 @@ function NewChatScreen({ ctx, pop }) {
     try {
       const data = await api.post('/api/chats', { userId: user.id });
       openChat(data.chat || data);
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
   async function messageYourself() {
     try {
       const data = await api.post('/api/chats', { userId: me.id });
       openChat(data.chat || data);
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
 
   const syncContacts = useCallback(async (silent) => {
@@ -3361,7 +3407,7 @@ function NewChatScreen({ ctx, pop }) {
             return true;
           }).slice(0, 100),
       });
-    } catch (e) { if (!silent) Alert.alert('BeraChat', e.message); } finally { setSyncing(false); }
+    } catch (e) { if (!silent) alertError(e); } finally { setSyncing(false); }
   }, [api]);
   useEffect(() => { syncContacts(true); }, [syncContacts]);
 
@@ -3507,13 +3553,13 @@ function ContactSettingsScreen({ ctx, pop }) {
   async function toggle(v) {
     setSaveContacts(v);
     try { await api.put('/api/contacts/settings', { saveContacts: v }); }
-    catch (e) { setSaveContacts(!v); Alert.alert('BeraChat', e.message); }
+    catch (e) { setSaveContacts(!v); alertError(e); }
   }
   async function unblock(u) {
     try {
       await api.post(`/api/users/${u.id}/block`, { blocked: false });
       setBlocked((b) => b.filter((x) => x.id !== u.id));
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 40 }}>
@@ -3639,7 +3685,7 @@ function NewContactScreen({ ctx, pop }) {
         Alert.alert('BeraChat', `Contact saved${syncNumber && fullPhone ? ' to your phone' : ''}. They are not on BeraChat yet — invite them from Select contact.`,
           [{ text: 'OK', onPress: pop }]);
       }
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    } catch (e) { alertError(e); } finally { setBusy(false); }
   }
 
   return (
@@ -3755,13 +3801,13 @@ function ContactsScreen({ ctx, pop }) {
     if (!phones.length) return Alert.alert('BeraChat', 'Paste at least one phone number.');
     setBusy(true);
     try { setFound(await discoverPhones(api, phones)); }
-    catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    catch (e) { alertError(e); } finally { setBusy(false); }
   }
   async function start(user) {
     try {
       const data = await api.post('/api/chats', { userId: user.id });
       openChat(data.chat || data);
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
   return (
     <View style={{ flex: 1 }}>
@@ -3804,7 +3850,7 @@ function MemberPicker({ ctx, picked, setPicked }) {
       const phones = [];
       (data || []).forEach((c) => (c.phoneNumbers || []).forEach((p) => p.number && phones.push(p.number)));
       setContactUsers(await discoverPhones(api, phones));
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
   const pickedList = Object.values(picked);
   const list = q.trim().length >= 2 ? results : contactUsers;
@@ -3865,7 +3911,7 @@ function NewGroupScreen({ ctx, pop }) {
     try {
       const data = await api.post('/api/groups', { name: name.trim(), memberIds });
       openChat(data.chat || data.group || data);
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
   return (
     <View style={{ flex: 1 }}>
@@ -3900,7 +3946,7 @@ function NewBroadcastScreen({ ctx, pop }) {
       });
       const b = data.broadcast || data.list || data;
       replace({ name: 'broadcast', broadcast: { ...b, members: Object.values(picked) } });
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
   return (
     <View style={{ flex: 1 }}>
@@ -3926,7 +3972,7 @@ function NewChannelScreen({ ctx, pop }) {
     try {
       const data = await api.post('/api/channels', { name: name.trim(), description: description.trim() });
       openChat(data.chat || data.channel || data);
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setBusy(false); }
+    } catch (e) { alertError(e); } finally { setBusy(false); }
   }
   return (
     <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled">
@@ -4150,23 +4196,25 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
   useEffect(() => {
     let alive = true;
     (async () => {
+      const pendingLocal = () => (ctx.outboxRef?.current || ctx.outbox || [])
+        .filter((x) => !x.kind && (String(x.chatId) === String(chat.id)
+          || (chat.id === 'bera-ai-local' && x.chatId === 'bera-ai-local')))
+        .map((x) => x.optimistic).filter(Boolean);
       try {
         const cached = await AsyncStorage.getItem(`berachat.msgs.${chat.id}`);
-        if (alive && cached) {
-          const parsed = JSON.parse(cached);
-          if (Array.isArray(parsed) && parsed.length) { setMessages(parsed); setLoading(false); }
+        if (alive) {
+          const parsed = cached ? JSON.parse(cached) : [];
+          const merged = mergeMessages(Array.isArray(parsed) ? parsed : [], pendingLocal());
+          if (merged.length) { setMessages(merged); setLoading(false); }
         }
       } catch { /* no cache yet */ }
+      if (chat.id === 'bera-ai-local') { if (alive) setLoading(false); return; }
       try {
         const data = await api.get(`/api/chats/${chat.id}/messages`);
-        if (alive) setMessages(asArray(data, ['messages']));
+        if (alive) setMessages(mergeMessages(asArray(data, ['messages']), pendingLocal()));
         markRead();
-      } catch (e) {
-        if (alive) setMessages((prev) => {
-          if (!prev.length) Alert.alert('BeraChat', e.message);
-          return prev;
-        });
-      } finally { if (alive) setLoading(false); }
+      } catch { /* offline: cached messages + banner, no popup */ }
+      finally { if (alive) setLoading(false); }
     })();
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4234,7 +4282,14 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
     const m = ev.message || ev;
     const forThis = String(ev.chatId ?? m.chatId ?? chat.id) === String(chat.id);
     if (!forThis) return;
-    if (ev.type === 'message:new') {
+    if (ev.type === 'outbox:sent') {
+      setMessages((prev) => {
+        const without = prev.filter((x) => x.id !== ev.localId);
+        return without.some((x) => x.id === ev.message.id) ? without : [...without, ev.message];
+      });
+    } else if (ev.type === 'outbox:failed') {
+      setMessages((prev) => prev.map((x) => (x.id === ev.localId ? { ...x, status: 'failed' } : x)));
+    } else if (ev.type === 'message:new') {
       setMessages((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m]));
       if (m.senderId !== me.id) markRead();
     } else if (ev.type === 'message:edit') {
@@ -4256,51 +4311,58 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
   }), [subscribeWs, chat.id, me.id, markRead]);
 
   const tickStatus = useCallback((msg) => {
+    if (msg.status === 'pending' || msg.status === 'failed') return msg.status;
     if (msg.status) return msg.status;
     if (readAt && new Date(msg.createdAt) <= new Date(readAt)) return 'read';
     if (msg.readBy?.length) return 'read';
     return 'delivered';
   }, [readAt]);
 
-  async function send(payload) {
-    const data = await api.post(`/api/chats/${chat.id}/messages`, payload);
-    const m = data.message || data;
-    if (m?.id) setMessages((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m]));
-    ctx.refreshChats();
-    return m;
+  function send(payload, media) {
+    // Optimistic + outbox: bubble appears instantly with a clock, sends
+    // immediately when online, queues silently when offline (WhatsApp way).
+    const id = localId();
+    const optimistic = {
+      id, clientMsgId: id, chatId: chat.id, senderId: me.id,
+      type: payload.type || 'text', body: payload.body || null,
+      mediaUrl: media?.uri || payload.mediaUrl || null,
+      replyToId: payload.replyToId || null,
+      createdAt: new Date().toISOString(), status: 'pending',
+    };
+    setMessages((prev) => [...prev, optimistic]);
+    ctx.queueMessage({
+      id, chatId: chat.id, ownerId: me.id, optimistic,
+      payload: { ...payload, replyToId: payload.replyToId && !String(payload.replyToId).startsWith('local-') ? payload.replyToId : undefined },
+      localUri: media?.uri, mime: media?.mime,
+    });
+    return optimistic;
   }
 
   async function onSendText() {
     const body = text.trim();
     if (!body || sending) return;
-    setSending(true);
     try {
       if (editing) {
-        const data = await api.patch(`/api/messages/${editing.id}`, { body });
-        const m = data.message || data;
         setMessages((prev) => prev.map((x) => (x.id === editing.id
-          ? { ...x, body, editedAt: new Date().toISOString(), ...(m?.id ? m : {}) } : x)));
+          ? { ...x, body, editedAt: new Date().toISOString() } : x)));
+        ctx.queueMessage({ id: localId(), kind: 'edit', messageId: editing.id, ownerId: me.id, payload: { body } });
         setEditing(null);
       } else {
-        await send({ type: 'text', body, replyToId: replyTo?.id || undefined });
+        send({ type: 'text', body, replyToId: replyTo?.id || undefined });
         setReplyTo(null);
       }
       setText('');
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setSending(false); }
+    } finally { setSending(false); }
   }
 
   async function sendMedia(asset) {
-    setSending(true);
-    try {
-      const isVideo = asset.type === 'video';
-      const url = await api.upload(asset.uri, asset.mimeType || (isVideo ? 'video/mp4' : 'image/jpeg'));
-      await send({
-        type: isVideo ? 'video' : 'image',
-        body: text.trim() || undefined, mediaUrl: url,
-        replyToId: replyTo?.id || undefined,
-      });
-      setText(''); setReplyTo(null);
-    } catch (e) { Alert.alert('BeraChat', e.message); } finally { setSending(false); }
+    const isVideo = asset.type === 'video';
+    send({
+      type: isVideo ? 'video' : 'image',
+      body: text.trim() || undefined,
+      replyToId: replyTo?.id || undefined,
+    }, { uri: asset.uri, mime: asset.mimeType || (isVideo ? 'video/mp4' : 'image/jpeg') });
+    setText(''); setReplyTo(null);
   }
 
   async function onPickMedia(fromCamera) {
@@ -4315,7 +4377,7 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
         : await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images', 'videos'], quality: 0.8 });
       if (res.canceled || !res.assets?.length) return;
       await sendMedia(res.assets[0]);
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
 
   async function onMic() {
@@ -4325,9 +4387,7 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
         setRecording(false);
         const uri = recorder.uri;
         if (!uri) return Alert.alert('BeraChat', 'Recording came back empty.');
-        setSending(true);
-        const url = await api.upload(uri, 'audio/m4a');
-        await send({ type: 'audio', mediaUrl: url, replyToId: replyTo?.id || undefined });
+        send({ type: 'audio', replyToId: replyTo?.id || undefined }, { uri, mime: 'audio/m4a' });
         setReplyTo(null);
       } else {
         const perm = await AudioModule.requestRecordingPermissionsAsync();
@@ -4339,7 +4399,7 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
       }
     } catch (e) {
       setRecording(false);
-      Alert.alert('BeraChat', `Voice note failed: ${e.message}`);
+      if (!isNetworkError(e)) Alert.alert('BeraChat', `Voice note failed: ${e.message}`);
     } finally { setSending(false); }
   }
 
@@ -4349,7 +4409,7 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
       if (data.chat) setChat(data.chat);
       setJoined(true);
       ctx.refreshChats();
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
 
   async function act(kind, msg, emoji) {
@@ -4380,21 +4440,21 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
         setMessages((prev) => prev.map((x) => (x.id === msg.id ? { ...x, deleted: true, body: null, mediaUrl: null } : x)));
         ctx.refreshChats();
       }
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
 
   async function forwardTo(target) {
     const msg = forwardMsg;
     setForwardMsg(null);
     if (!msg) return;
-    try {
-      await api.post(`/api/chats/${target.id}/messages`, {
+    ctx.queueMessage({
+      id: localId(), chatId: target.id, ownerId: me.id,
+      payload: {
         type: msg.type || 'text', body: msg.body || undefined,
         mediaUrl: msg.mediaUrl || undefined, forwarded: true,
-      });
-      ctx.refreshChats();
-      Alert.alert('BeraChat', `Forwarded to ${chatTitle(target, me)}.`);
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+      },
+    });
+    Alert.alert('BeraChat', `Forwarded to ${chatTitle(target, me)}.`);
   }
 
   // Build list items with date chips + grouping.
@@ -4742,7 +4802,7 @@ function InfoScreen({ ctx, pop, chat }) {
       setAdding(false);
       ctx.refreshChats();
       Alert.alert('BeraChat', 'Members added.');
-    } catch (e) { Alert.alert('BeraChat', e.message); }
+    } catch (e) { alertError(e); }
   }
 
   function leave() {
@@ -4756,7 +4816,7 @@ function InfoScreen({ ctx, pop, chat }) {
             await api.post(`/api/chats/${chat.id}/leave`);
             await ctx.refreshChats();
             ctx.popToRoot();
-          } catch (e) { Alert.alert('BeraChat', e.message); }
+          } catch (e) { alertError(e); }
         },
       },
     ]);
@@ -4879,6 +4939,27 @@ function InfoScreen({ ctx, pop, chat }) {
 }
 
 /* ---------------- App root ---------------- */
+class ErrorBoundary extends React.Component {
+  constructor(props) { super(props); this.state = { error: null }; }
+  static getDerivedStateFromError(error) { return { error }; }
+  componentDidCatch() {}
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <View style={{ flex: 1, backgroundColor: C.bg, alignItems: 'center', justifyContent: 'center', padding: 32 }}>
+        <Text style={{ color: C.text, fontSize: 18, fontWeight: '600', marginBottom: 8 }}>Something went wrong</Text>
+        <Text style={{ color: C.muted, fontSize: 14, textAlign: 'center', marginBottom: 20 }}>
+          This screen hit a problem. Your chats are safe on this phone.
+        </Text>
+        <Pressable onPress={() => this.setState({ error: null })}
+          style={{ backgroundColor: C.bright, borderRadius: 24, paddingHorizontal: 28, height: 44, justifyContent: 'center' }}>
+          <Text style={{ color: '#0B141A', fontWeight: '600', fontSize: 15 }}>Try again</Text>
+        </Pressable>
+      </View>
+    );
+  }
+}
+
 export default function App() {
   const [booted, setBooted] = useState(false);
   const [server, setServerState] = useState(DEFAULT_SERVER);
@@ -4899,6 +4980,12 @@ export default function App() {
   const [prefs, setPrefsState] = useState({ ...PREFS });
   const [accounts, setAccounts] = useState([]);
   const [addingAccount, setAddingAccount] = useState(false);
+  const [online, setOnline] = useState(true);
+  const [outbox, setOutbox] = useState([]);
+  const [beraAiChatId, setBeraAiChatIdState] = useState(null);
+  const outboxRef = useRef([]);
+  const flushingRef = useRef(false);
+  const flushTimer = useRef(null);
   const wsRef = useRef(null);
   const meRef = useRef(null);
   const refreshTimer = useRef(null);
@@ -4937,7 +5024,7 @@ export default function App() {
   useEffect(() => {
     (async () => {
       const [savedServer, savedToken, savedMe, savedPinned, savedViewed, savedStarred,
-        savedPrefs, savedAccounts, savedChats] = await Promise.all([
+        savedPrefs, savedAccounts, savedChats, savedOutbox, savedStatus, savedBeraAiId] = await Promise.all([
         AsyncStorage.getItem('berachat.server'),
         AsyncStorage.getItem('berachat.token'),
         AsyncStorage.getItem('berachat.me'),
@@ -4947,6 +5034,9 @@ export default function App() {
         AsyncStorage.getItem('berachat.prefs'),
         AsyncStorage.getItem('berachat.accounts'),
         AsyncStorage.getItem('berachat.chatsCache'),
+        AsyncStorage.getItem('berachat.outbox'),
+        AsyncStorage.getItem('berachat.statusCache'),
+        AsyncStorage.getItem('berachat.beraAiChatId'),
       ]);
       if (savedPrefs) {
         try { Object.assign(PREFS, JSON.parse(savedPrefs)); } catch { /* ignore */ }
@@ -4976,6 +5066,13 @@ export default function App() {
         AsyncStorage.setItem('berachat.accounts', JSON.stringify(parsedAccounts)).catch(() => {});
       }
       setAccounts(parsedAccounts);
+      if (savedOutbox) {
+        try { const q = JSON.parse(savedOutbox); if (Array.isArray(q)) { outboxRef.current = q; setOutbox(q); } } catch { /* ignore */ }
+      }
+      if (savedStatus && parsedMe) {
+        try { setStatusData(normalizeStatus(JSON.parse(savedStatus), parsedMe, viewedRef.current)); } catch { /* ignore */ }
+      }
+      if (savedBeraAiId) setBeraAiChatIdState(savedBeraAiId);
       setBooted(true);
     })();
   }, []);
@@ -4988,7 +5085,16 @@ export default function App() {
   const refreshChats = useCallback(async () => {
     if (!token) return;
     setRefreshing(true);
-    try { setChats(asArray(await api.get('/api/chats'), ['chats'])); } catch { /* keep list */ }
+    try {
+      const list = asArray(await api.get('/api/chats'), ['chats']);
+      setChats(list);
+      const ai = list.find((c) => c.type === 'dm' && (c.peer?.username === 'beraai'
+        || (c.members || []).some((m) => (m.user || m)?.username === 'beraai')));
+      if (ai?.id) {
+        setBeraAiChatIdState(ai.id);
+        AsyncStorage.setItem('berachat.beraAiChatId', String(ai.id)).catch(() => {});
+      }
+    } catch { /* keep cached list */ }
     finally { setRefreshing(false); }
   }, [api, token]);
 
@@ -5008,8 +5114,127 @@ export default function App() {
     try {
       const data = await api.get('/api/status');
       setStatusData(normalizeStatus(data, me, viewedRef.current));
-    } catch { setStatusData({ mine: [], groups: [] }); }
+      AsyncStorage.setItem('berachat.statusCache', JSON.stringify(data)).catch(() => {});
+    } catch { /* keep cached status — offline-first, no blanking */ }
   }, [api, token, me]);
+
+
+  /* ---- Offline outbox: compose anywhere, send when connectivity returns ---- */
+  const persistOutbox = useCallback((q) => {
+    outboxRef.current = q;
+    setOutbox(q);
+    AsyncStorage.setItem('berachat.outbox', JSON.stringify(q)).catch(() => {});
+  }, []);
+
+  const setBeraAiChatId = useCallback((id) => {
+    if (!id) return;
+    setBeraAiChatIdState(id);
+    AsyncStorage.setItem('berachat.beraAiChatId', String(id)).catch(() => {});
+  }, []);
+
+  const flushOutbox = useCallback(async () => {
+    if (flushingRef.current || !token || !me) return;
+    if (!outboxRef.current.length) return;
+    flushingRef.current = true;
+    try {
+      while (outboxRef.current.length) {
+        const item = outboxRef.current[0];
+        if (item.ownerId && String(item.ownerId) !== String(me.id)) break;
+        try {
+          if (item.kind === 'edit') {
+            await api.patch(`/api/messages/${item.messageId}`, { body: item.payload.body });
+            persistOutbox(outboxRef.current.filter((x) => x.id !== item.id));
+            continue;
+          }
+          if (item.kind === 'status') {
+            let payload = { ...item.payload };
+            if (item.localUri) payload = { ...payload, mediaUrl: await api.upload(item.localUri, item.mime) };
+            await api.post('/api/status', payload);
+            persistOutbox(outboxRef.current.filter((x) => x.id !== item.id));
+            refreshStatusRef.current?.();
+            continue;
+          }
+          if (item.kind === 'statusReply') {
+            await api.post(`/api/status/${item.statusId}/reply`, { text: item.payload.text });
+            persistOutbox(outboxRef.current.filter((x) => x.id !== item.id));
+            continue;
+          }
+          let chatId = item.chatId;
+          if (chatId === 'bera-ai-local') {
+            if (beraAiChatId) chatId = beraAiChatId;
+            else {
+              const data = await api.post('/api/bera-ai/open');
+              chatId = (data.chat || data)?.id;
+              if (!chatId) throw Object.assign(new Error('Network request failed'), { network: true });
+              setBeraAiChatId(chatId);
+            }
+          }
+          let payload = { ...item.payload, clientMsgId: item.id };
+          if (item.localUri) {
+            const url = await api.upload(item.localUri, item.mime);
+            payload = { ...payload, mediaUrl: url };
+          }
+          const data = await api.post(`/api/chats/${chatId}/messages`, payload);
+          const message = data.message || data;
+          persistOutbox(outboxRef.current.filter((x) => x.id !== item.id));
+          wsListeners.current.forEach((fn) => {
+            try { fn({ type: 'outbox:sent', chatId, localId: item.id, message }); } catch { /* listener */ }
+          });
+          setChats((prev) => prev.map((c) => (String(c.id) === String(chatId)
+            ? { ...c, lastMessage: message, updatedAt: message.createdAt } : c)));
+        } catch (e) {
+          if (isNetworkError(e)) {
+            const attempts = (item.attempts || 0) + 1;
+            persistOutbox(outboxRef.current.map((x) => (x.id === item.id ? { ...x, attempts } : x)));
+            clearTimeout(flushTimer.current);
+            flushTimer.current = setTimeout(() => flushOutboxRef.current?.(), backoffDelay(attempts, 2000, 30000));
+            break;
+          }
+          // Permanent rejection (blocked, bad request): drop so one bad
+          // message never poisons the queue. No popup.
+          persistOutbox(outboxRef.current.filter((x) => x.id !== item.id));
+          wsListeners.current.forEach((fn) => {
+            try { fn({ type: 'outbox:failed', chatId: item.chatId, localId: item.id }); } catch { /* listener */ }
+          });
+        }
+      }
+    } finally { flushingRef.current = false; }
+  }, [api, token, me, beraAiChatId, persistOutbox, setBeraAiChatId]);
+  const flushOutboxRef = useRef(null);
+  const refreshStatusRef = useRef(null);
+  refreshStatusRef.current = refreshStatus;
+  flushOutboxRef.current = flushOutbox;
+
+  const queueMessage = useCallback((item) => {
+    persistOutbox(enqueueOutbox(outboxRef.current, { attempts: 0, createdAt: new Date().toISOString(), ...item }));
+    setTimeout(() => flushOutboxRef.current?.(), 50);
+  }, [persistOutbox]);
+
+  // Connectivity: NetInfo drives the banner + auto-send on reconnect.
+  useEffect(() => {
+    const apply = (state) => {
+      const isOn = !!state?.isConnected && state?.isInternetReachable !== false;
+      setOnline(isOn);
+      if (isOn) {
+        setTimeout(() => flushOutboxRef.current?.(), 100);
+        refreshChatsRef.current?.();
+      }
+    };
+    NetInfo.fetch().then(apply).catch(() => {});
+    const unsub = NetInfo.addEventListener(apply);
+    const retry = setInterval(() => { if (outboxRef.current.length) flushOutboxRef.current?.(); }, 20000);
+    return () => { unsub(); clearInterval(retry); };
+  }, []);
+
+  // Client keepalive: warm the server instance while the app is open.
+  useEffect(() => {
+    if (!token) return undefined;
+    const ping = () => { api.get('/health').catch(() => {}); };
+    const t = setInterval(ping, 4 * 60 * 1000);
+    return () => clearInterval(t);
+  }, [api, token]);
+
+  useEffect(() => { if (token && me) flushOutbox(); }, [token, me, flushOutbox]);
 
   const activateAccount = useCallback((acc) => {
     setServerState(acc.server || DEFAULT_SERVER);
@@ -5191,7 +5416,7 @@ export default function App() {
             await api.post(`/api/users/${user.id}/block`, { blocked: true });
             await refreshChats();
             after?.();
-          } catch (e) { Alert.alert('BeraChat', e.message); }
+          } catch (e) { alertError(e); }
         },
       },
     ]);
@@ -5273,7 +5498,7 @@ export default function App() {
     prefs, setPref, accounts, onAuthed,
     switchAccount: activateAccount,
     addAccount: () => setAddingAccount(true),
-    toggleFavourite, readAllChats,
+    toggleFavourite, readAllChats, online, outbox, outboxRef, queueMessage, beraAiChatId, setBeraAiChatId,
   };
 
   if (!booted) {
@@ -5289,13 +5514,24 @@ export default function App() {
   return (
     <View style={s.root}>
       <StatusBar style={C.bg === LIGHT.bg ? 'dark' : 'light'} backgroundColor={C.bg} />
+      {token && me && (!online || outbox.length > 0) && (
+        <View style={{ backgroundColor: C.raised, paddingVertical: 6, paddingHorizontal: 14, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Ionicons name={online ? 'sync-outline' : 'cloud-offline-outline'} size={15} color={C.muted} />
+          <Text style={{ color: C.muted, fontSize: 12.5 }}>
+            {!online
+              ? `You're offline${outbox.length ? ` · ${outbox.length} message${outbox.length > 1 ? 's' : ''} will send when you reconnect` : ' · chats are saved on this phone'}`
+              : `Sending ${outbox.length} queued message${outbox.length > 1 ? 's' : ''}…`}
+          </Text>
+        </View>
+      )}
       {addingAccount ? (
         <AuthScreen server={server} setServer={setServer} onAuthed={onAuthed}
           onCancel={() => setAddingAccount(false)} />
       ) : !token || !me ? (
         <AuthScreen server={server} setServer={setServer} onAuthed={onAuthed} />
       ) : top ? (
-        top.name === 'chat' ? (
+        <ErrorBoundary key={top.name + String(top.chat?.id || '')}>
+        {top.name === 'chat' ? (
           <ConversationScreen key={String(top.chat.id)} ctx={ctx} pop={pop} chat={top.chat} />
         ) : top.name === 'info' ? (
           <InfoScreen ctx={ctx} pop={pop} chat={top.chat} />
@@ -5365,13 +5601,16 @@ export default function App() {
           <QrScreen ctx={ctx} pop={pop} />
         ) : top.name === 'scanQr' ? (
           <ScanQrScreen ctx={ctx} pop={pop} />
-        ) : null
+        ) : null}
+        </ErrorBoundary>
       ) : (
         <>
-          {tab === 'chats' && <ChatsTab ctx={ctx} />}
-          {tab === 'updates' && <UpdatesTab ctx={ctx} />}
-          {tab === 'communities' && <CommunitiesTab ctx={ctx} />}
-          {tab === 'calls' && <CallsTab ctx={ctx} />}
+          <ErrorBoundary key={tab}>
+            {tab === 'chats' && <ChatsTab ctx={ctx} />}
+            {tab === 'updates' && <UpdatesTab ctx={ctx} />}
+            {tab === 'communities' && <CommunitiesTab ctx={ctx} />}
+            {tab === 'calls' && <CallsTab ctx={ctx} />}
+          </ErrorBoundary>
           <BottomNav ctx={ctx} />
         </>
       )}
