@@ -16,7 +16,8 @@ const C = {
   inc: '#202C33', bg: '#0B141A', text: '#E9EDEF', muted: '#8696A0',
   divider: '#222D34', input: '#2A3942', blue: '#53BDEB', danger: '#F15C6D',
 };
-const DEFAULT_SERVER = 'https://berachat-beratech.manus.space';
+const DEFAULT_SERVER = 'https://berahost-fbeiqtj7.manus.space/web/site-5013b0359df25b';
+const LEGACY_SERVERS = ['https://berachat-beratech.manus.space'];
 const REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '🙏'];
 
 // ---------- helpers ----------
@@ -122,7 +123,7 @@ function AuthScreen({ server, setServer, onAuthed }) {
 
   return (
     <ScrollView contentContainerStyle={s.authWrap} keyboardShouldPersistTaps="handled">
-      <View style={s.logoBubble}><Text style={s.logoB}>B</Text></View>
+      <Pressable onLongPress={() => setShowServer(!showServer)} delayLongPress={800}><View style={s.logoBubble}><Text style={s.logoB}>B</Text></View></Pressable>
       <Text style={s.appName}>BeraChat</Text>
       <Text style={s.authSub}>{mode === 'login' ? 'Welcome back' : 'Create your account'}</Text>
       {mode === 'register' && (
@@ -138,9 +139,6 @@ function AuthScreen({ server, setServer, onAuthed }) {
       </Pressable>
       <Pressable onPress={() => setMode(mode === 'login' ? 'register' : 'login')}>
         <Text style={s.link}>{mode === 'login' ? "New here? Create an account" : 'Already have an account? Log in'}</Text>
-      </Pressable>
-      <Pressable onPress={() => setShowServer(!showServer)}>
-        <Text style={[s.link, { color: C.muted }]}>Server settings</Text>
       </Pressable>
       {showServer && (
         <View style={{ width: '100%' }}>
@@ -791,7 +789,7 @@ function ProfileScreen({ api, me, setMe, server, setServer, onBack, onLogout }) 
         <Pressable style={[s.primaryBtn, { backgroundColor: C.inc, marginTop: 26 }]} onPress={onLogout}>
           <Text style={[s.primaryBtnText, { color: C.danger }]}>Log out</Text>
         </Pressable>
-        <Text style={[s.hint, { textAlign: 'center', marginVertical: 20 }]}>BeraChat v1.0.0</Text>
+        <Text style={[s.hint, { textAlign: 'center', marginVertical: 20 }]}>BeraChat v1.0.1</Text>
       </View>
     </ScrollView>
   );
@@ -827,7 +825,7 @@ export default function App() {
         AsyncStorage.getItem('berachat.token'),
         AsyncStorage.getItem('berachat.me'),
       ]);
-      if (savedServer) setServerState(savedServer);
+      if (savedServer && !LEGACY_SERVERS.includes(savedServer.trim().replace(/\/+$/, ''))) setServerState(savedServer);
       if (savedToken) setToken(savedToken);
       if (savedMe) { try { setMe(JSON.parse(savedMe)); } catch {} }
       setBooted(true);
