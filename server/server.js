@@ -213,6 +213,7 @@ function publicMessage(m, reactions = [], starred = false) {
     editedAt: m.editedAt || null,
     deleted: !!m.deleted,
     pinned: !!m.pinned,
+    forwarded: !!m.forwarded,
     starred: !!starred,
     reactions: reactions.map((r) => ({ userId: r.userId, emoji: r.emoji })),
     createdAt: m.createdAt,
@@ -250,7 +251,7 @@ async function serializeChat(chat, forUserId, { light = false } = {}) {
   }));
   const mine = members.find((m) => m.userId === forUserId) || null;
   const [last, pinnedMessage, unreadCount] = await Promise.all([
-    store.lastMessage(chat.id),
+    store.lastMessage(chat.id, forUserId),
     light ? Promise.resolve(null) : store.getPinnedMessage(chat.id),
     mine ? store.unreadCount(chat.id, forUserId, mine.lastReadAt) : Promise.resolve(0),
   ]);
@@ -881,7 +882,7 @@ async function dispatchBotWebhooks(chat, message, senderId) {
   } catch { /* webhooks never break message delivery */ }
 }
 
-async function createAndBroadcastMessage(chat, sender, { type, body, mediaUrl, replyToId, clientMsgId }) {
+async function createAndBroadcastMessage(chat, sender, { type, body, mediaUrl, replyToId, clientMsgId, forwarded }) {
   // Idempotent send: offline outbox retries reuse clientMsgId as the
   // message id, so a retry after a lost response never duplicates.
   if (clientMsgId && /^[A-Za-z0-9-]{8,80}$/.test(String(clientMsgId))) {
@@ -893,7 +894,7 @@ async function createAndBroadcastMessage(chat, sender, { type, body, mediaUrl, r
   }
   const msg = await store.createMessage({
     id: clientMsgId && /^[A-Za-z0-9-]{8,80}$/.test(String(clientMsgId)) ? String(clientMsgId) : undefined,
-    chatId: chat.id, senderId: sender.id, type, body, mediaUrl, replyToId,
+    chatId: chat.id, senderId: sender.id, type, body, mediaUrl, replyToId, forwarded: !!forwarded,
   });
   await store.setMemberState(chat.id, sender.id, { lastReadAt: msg.createdAt });
   const [serialized] = await serializeMessages([msg]);
@@ -1040,7 +1041,7 @@ async function route(req, res) {
         const original = await store.getMessage(body.replyToId);
         if (original && original.chatId === chat.id) replyToId = original.id;
       }
-      const message = await createAndBroadcastMessage(chat, user, { type, body: text, mediaUrl, replyToId });
+      const message = await createAndBroadcastMessage(chat, user, { type, body: text, mediaUrl, replyToId, forwarded: !!body.forwarded });
       return sendJson(res, 201, { message, chatId: chat.id });
     }
     if (method === 'GET' && pathname === '/api/bot/updates') {
@@ -1791,7 +1792,7 @@ async function route(req, res) {
       const limit = Math.max(1, Math.min(parseInt(url.searchParams.get('limit') || '100', 10) || 100, 500));
       const before = url.searchParams.get('before') || null;
       // Fetch one extra to know whether an older page exists.
-      const fetched = await store.listMessages(chatId, { limit: limit + 1, before });
+      const fetched = await store.listMessages(chatId, { limit: limit + 1, before, viewerId: user.id });
       const hasMore = fetched.length > limit;
       const messages = hasMore ? fetched.slice(fetched.length - limit) : fetched;
       const pinnedMessage = await store.getPinnedMessage(chatId);
@@ -1824,7 +1825,7 @@ async function route(req, res) {
         const original = await store.getMessage(body.replyToId);
         if (original && original.chatId === chatId) replyToId = original.id;
       }
-      const serialized = await createAndBroadcastMessage(chat, user, { type, body: text, mediaUrl, replyToId, clientMsgId: body.clientMsgId });
+      const serialized = await createAndBroadcastMessage(chat, user, { type, body: text, mediaUrl, replyToId, clientMsgId: body.clientMsgId, forwarded: !!body.forwarded });
       // Bera AI auto-reply (async, never blocks the sender).
       const stored = await store.getMessage(serialized.id);
       maybeBeraAiReply(chat, stored, user).catch(() => {});
@@ -1883,8 +1884,30 @@ async function route(req, res) {
       return sendJson(res, 200, { message: serialized });
     }
 
+    if (method === 'GET' && seg[3] === 'info') {
+      await requireMember(message.chatId, user.id);
+      const members = await store.getMembers(message.chatId);
+      const receipts = [];
+      for (const m of members) {
+        if (m.userId === message.senderId) continue;
+        const u = await store.getUserById(m.userId);
+        receipts.push({
+          userId: m.userId, name: u ? u.name : null, username: u ? u.username : null,
+          readAt: m.lastReadAt && m.lastReadAt >= message.createdAt ? m.lastReadAt : null,
+        });
+      }
+      const [serialized] = await serializeMessages([message], user.id);
+      return sendJson(res, 200, { message: serialized, receipts });
+    }
+
     if (method === 'DELETE' && !seg[3]) {
-      if (message.senderId !== user.id) throw new HttpError(403, 'You can only delete your own messages');
+      const scope = url.searchParams.get('scope');
+      if (scope === 'me') {
+        await requireMember(message.chatId, user.id);
+        await store.hideMessage(user.id, messageId);
+        return sendJson(res, 200, { ok: true, messageId, scope: 'me' });
+      }
+      if (message.senderId !== user.id) throw new HttpError(403, 'You can only delete your own messages for everyone');
       const updated = await store.updateMessage(messageId, { deleted: true, body: null });
       const [serialized] = await serializeMessages([updated]);
       await broadcastToChat(message.chatId, {
@@ -1895,7 +1918,10 @@ async function route(req, res) {
 
     if (method === 'POST' && seg[3] === 'star') {
       await requireMember(message.chatId, user.id);
-      const starred = await store.toggleStar(user.id, messageId);
+      const body = await readJson(req).catch(() => ({}));
+      const starred = body && body.starred !== undefined
+        ? await store.setStar(user.id, messageId, !!body.starred)
+        : await store.toggleStar(user.id, messageId);
       return sendJson(res, 200, { starred, messageId, chatId: message.chatId });
     }
 
@@ -1923,8 +1949,7 @@ async function route(req, res) {
     if (method === 'POST' && seg[3] === 'react') {
       await requireMember(message.chatId, user.id);
       const body = await readJson(req);
-      const emoji = String(body.emoji || '').trim();
-      if (!emoji) throw new HttpError(400, 'emoji is required');
+      const emoji = String(body.emoji || '').trim(); // empty = remove my reaction
       const reactions = await store.setReaction(messageId, user.id, emoji);
       const payload = {
         type: 'message:react', chatId: message.chatId, messageId,

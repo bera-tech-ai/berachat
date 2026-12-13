@@ -4037,7 +4037,7 @@ function VoiceNote({ uri, mine, avatarUri, name }) {
   );
 }
 
-const Bubble = React.memo(function Bubble({ msg, chat, ctx, replyMsg, groupedPrev, onLongPress, onReply, tickStatus }) {
+const Bubble = React.memo(function Bubble({ msg, chat, ctx, replyMsg, groupedPrev, onLongPress, onReply, tickStatus, selecting, selected, onToggleSelect }) {
   const { me, api } = ctx;
   const fontScale = ctx.prefs?.fontScale || 1;
   const msgTextStyle = [s.msgText, { fontSize: 16 * fontScale, lineHeight: 21 * fontScale }];
@@ -4064,7 +4064,13 @@ const Bubble = React.memo(function Bubble({ msg, chat, ctx, replyMsg, groupedPre
 
   return (
     <View style={[s.bubbleWrap, mine ? { alignItems: 'flex-end' } : { alignItems: 'flex-start' },
-      { marginTop: groupedPrev ? 2 : 10 }]}>
+      { marginTop: groupedPrev ? 2 : 10 },
+      selecting && { flexDirection: 'row', alignItems: 'center', backgroundColor: selected ? 'rgba(33,192,99,0.14)' : 'transparent', borderRadius: 8, paddingHorizontal: 4 }]}> 
+      {selecting && (
+        <Pressable onPress={() => onToggleSelect(msg)} hitSlop={8} style={{ marginRight: 6 }}>
+          <Ionicons name={selected ? 'checkmark-circle' : 'ellipse-outline'} size={24} color={selected ? C.bright : C.muted} />
+        </Pressable>
+      )}
       <Animated.View style={{ transform: [{ translateX: tx }], maxWidth: '88%' }} {...pan.panHandlers}>
         <View style={{
           position: 'absolute', left: -38, top: '50%', marginTop: -14, width: 28, height: 28, borderRadius: 14,
@@ -4072,7 +4078,7 @@ const Bubble = React.memo(function Bubble({ msg, chat, ctx, replyMsg, groupedPre
         }}>
           <Ionicons name="arrow-undo" size={15} color={C.text} />
         </View>
-        <Pressable onLongPress={() => onLongPress(msg)} delayLongPress={320}
+        <Pressable onLongPress={() => onLongPress(msg)} onPress={selecting ? () => onToggleSelect(msg) : undefined} delayLongPress={320}
           style={[s.bubble, {
             backgroundColor: mine ? C.out : C.inc,
             borderTopRightRadius: mine && tail ? 0 : 8,
@@ -4146,6 +4152,11 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
   const [editing, setEditing] = useState(null);
   const [actionMsg, setActionMsg] = useState(null);
   const [forwardMsg, setForwardMsg] = useState(null);
+  const [forwardList, setForwardList] = useState(null);
+  const [selectedIds, setSelectedIds] = useState({});
+  const [infoMsg, setInfoMsg] = useState(null);
+  const [infoData, setInfoData] = useState(null);
+  const [reactPickerMsg, setReactPickerMsg] = useState(null);
   const [sending, setSending] = useState(false);
   const [recording, setRecording] = useState(false);
   const [recordSecs, setRecordSecs] = useState(0);
@@ -4435,26 +4446,95 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
         const next = !msg.pinned;
         setMessages((prev) => prev.map((x) => (x.id === msg.id ? { ...x, pinned: next } : x)));
         try { await api.post(`/api/messages/${msg.id}/pin`, { pinned: next }); } catch { /* kept locally */ }
+      } else if (kind === 'select') {
+        setSelectedIds({ [msg.id]: true });
+      } else if (kind === 'info') {
+        setInfoMsg(msg); setInfoData(null);
+        try { setInfoData(await api.get(`/api/messages/${msg.id}/info`)); }
+        catch { setInfoData({ receipts: [] }); }
       } else if (kind === 'delete') {
-        await api.del(`/api/messages/${msg.id}`);
-        setMessages((prev) => prev.map((x) => (x.id === msg.id ? { ...x, deleted: true, body: null, mediaUrl: null } : x)));
-        ctx.refreshChats();
+        const mineMsg = msg.senderId === me.id;
+        Alert.alert('Delete message?', mineMsg
+          ? 'Delete for everyone removes it for all participants. Delete for me removes it only on your account.'
+          : 'This message will be removed only on your account.', [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Delete for me', onPress: async () => {
+              try {
+                await api.del(`/api/messages/${msg.id}?scope=me`);
+                setMessages((prev) => prev.filter((x) => x.id !== msg.id));
+                ctx.refreshChats();
+              } catch (e) { alertError(e); }
+            },
+          },
+          ...(mineMsg ? [{
+            text: 'Delete for everyone', style: 'destructive', onPress: async () => {
+              try {
+                await api.del(`/api/messages/${msg.id}`);
+                setMessages((prev) => prev.map((x) => (x.id === msg.id ? { ...x, deleted: true, body: null, mediaUrl: null } : x)));
+                ctx.refreshChats();
+              } catch (e) { alertError(e); }
+            },
+          }] : []),
+        ]);
       }
     } catch (e) { alertError(e); }
   }
 
   async function forwardTo(target) {
-    const msg = forwardMsg;
-    setForwardMsg(null);
-    if (!msg) return;
-    ctx.queueMessage({
-      id: localId(), chatId: target.id, ownerId: me.id,
-      payload: {
-        type: msg.type || 'text', body: msg.body || undefined,
-        mediaUrl: msg.mediaUrl || undefined, forwarded: true,
-      },
+    const list = forwardList || (forwardMsg ? [forwardMsg] : []);
+    setForwardMsg(null); setForwardList(null); setSelectedIds({});
+    if (!list.length) return;
+    list.filter((m) => !m.deleted).forEach((msg) => {
+      ctx.queueMessage({
+        id: localId(), chatId: target.id, ownerId: me.id,
+        payload: {
+          type: msg.type || 'text', body: msg.body || undefined,
+          mediaUrl: msg.mediaUrl || undefined, forwarded: true,
+        },
+      });
     });
-    Alert.alert('BeraChat', `Forwarded to ${chatTitle(target, me)}.`);
+    Alert.alert('BeraChat', `Forwarded ${list.length} message${list.length > 1 ? 's' : ''} to ${chatTitle(target, me)}.`);
+  }
+
+  const selectedMsgs = messages.filter((m) => selectedIds[m.id]);
+  const selecting = selectedMsgs.length > 0;
+  function toggleSelect(msg) {
+    setSelectedIds((prev) => {
+      const next = { ...prev };
+      if (next[msg.id]) delete next[msg.id]; else next[msg.id] = true;
+      return next;
+    });
+  }
+  async function deleteSelected() {
+    const list = selectedMsgs;
+    const mineCount = list.filter((m) => m.senderId === me.id && !m.deleted).length;
+    Alert.alert(`Delete ${list.length} message${list.length > 1 ? 's' : ''}?`,
+      mineCount ? 'Delete for everyone applies to your messages; the rest are deleted for you only.'
+        : 'These will be removed only on your account.', [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete for me', onPress: async () => {
+            for (const m of list) { try { await api.del(`/api/messages/${m.id}?scope=me`); } catch { /* keep going */ } }
+            setMessages((prev) => prev.filter((x) => !selectedIds[x.id]));
+            setSelectedIds({}); ctx.refreshChats();
+          },
+        },
+        ...(mineCount ? [{
+          text: 'Delete for everyone', style: 'destructive', onPress: async () => {
+            for (const m of list) {
+              try {
+                if (m.senderId === me.id && !m.deleted) await api.del(`/api/messages/${m.id}`);
+                else await api.del(`/api/messages/${m.id}?scope=me`);
+              } catch { /* keep going */ }
+            }
+            setMessages((prev) => prev
+              .filter((x) => !(selectedIds[x.id] && x.senderId !== me.id))
+              .map((x) => (selectedIds[x.id] ? { ...x, deleted: true, body: null, mediaUrl: null } : x)));
+            setSelectedIds({}); ctx.refreshChats();
+          },
+        }] : []),
+      ]);
   }
 
   // Build list items with date chips + grouping.
@@ -4501,6 +4581,23 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
   const panelHeight = Math.min(Math.max(lastKbHeight.current, 280), 360);
   return (
     <View style={{ flex: 1, paddingBottom: emojiOpen ? 0 : kbHeight }}>
+      {selecting ? (
+        <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, paddingVertical: 10, backgroundColor: C.surface }}>
+          <IconBtn name="close" onPress={() => setSelectedIds({})} />
+          <Text style={{ flex: 1, color: C.text, fontSize: 18, fontWeight: '600' }}>{selectedMsgs.length} selected</Text>
+          <IconBtn name="copy-outline" onPress={async () => {
+            await Clipboard.setStringAsync(selectedMsgs.map((m) => m.body || '').filter(Boolean).join('\n'));
+            setSelectedIds({});
+          }} />
+          <IconBtn name="star-outline" onPress={async () => {
+            for (const m of selectedMsgs) { try { await api.post(`/api/messages/${m.id}/star`, { starred: true }); } catch { /* offline */ } }
+            setMessages((prev) => prev.map((x) => (selectedIds[x.id] ? { ...x, starred: true } : x)));
+            setSelectedIds({});
+          }} />
+          <IconBtn name="arrow-redo-outline" onPress={() => setForwardList(selectedMsgs)} />
+          <IconBtn name="trash-outline" onPress={deleteSelected} />
+        </View>
+      ) : (
       <ScreenHeader
         title={chatTitle(chat, me)} subtitle={subtitle} onBack={pop}
         avatar={isAi ? <BeraAiAvatar size={40} /> : <Avatar name={chatTitle(chat, me)} size={40} uri={api.abs(chatAvatar(chat, me))}
@@ -4514,6 +4611,7 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
           </View>
         )}
       />
+      )}
       {searchOpen && (
         <View style={{ flexDirection: 'row', alignItems: 'center', backgroundColor: C.surface, paddingHorizontal: 8, paddingBottom: 8 }}>
           <View style={{ flex: 1, paddingHorizontal: 4 }}>
@@ -4560,7 +4658,8 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
               <Bubble
                 msg={item.msg} chat={chat} ctx={ctx} groupedPrev={item.groupedPrev}
                 replyMsg={item.msg.replyTo || (item.msg.replyToId ? byId[item.msg.replyToId] : null)}
-                onLongPress={setActionMsg}
+                onLongPress={selecting ? toggleSelect : setActionMsg}
+                selecting={selecting} selected={!!selectedIds[item.msg.id]} onToggleSelect={toggleSelect}
                 onReply={() => setReplyTo(item.msg)}
                 tickStatus={tickStatus(item.msg)}
               />
@@ -4715,14 +4814,16 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
         <Pressable style={s.modalBg} onPress={() => setActionMsg(null)}>
           <View style={{ width: '100%' }}>
             <View style={s.reactRow}>
-              {REACTIONS.map((e) => (
-                <Pressable key={e} onPress={() => act('react', actionMsg, e)} hitSlop={4}
+              {[...REACTIONS, '+'].map((e) => (
+                <Pressable key={e} onPress={() => (e === '+' ? (setReactPickerMsg(actionMsg), setActionMsg(null)) : act('react', actionMsg, e))} hitSlop={4}
                   style={{
                     width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center',
                     backgroundColor: (actionMsg?.reactions || []).some((r) => r.userId === me.id && r.emoji === e)
                       ? C.chipActive : 'transparent',
                   }}>
-                  <Text style={{ fontSize: 26 }}>{e}</Text>
+                  {e === '+'
+                    ? <Ionicons name="add" size={24} color={C.muted} />
+                    : <Text style={{ fontSize: 26 }}>{e}</Text>}
                 </Pressable>
               ))}
             </View>
@@ -4735,8 +4836,9 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
                 ['star', actionMsg.starred ? 'star' : 'star-outline', actionMsg.starred ? 'Unstar' : 'Star'],
                 ...(actionMsg.senderId === me.id && actionMsg.type === 'text' && !actionMsg.deleted
                   ? [['edit', 'pencil-outline', 'Edit']] : []),
-                ...(actionMsg.senderId === me.id && !actionMsg.deleted
-                  ? [['delete', 'trash-outline', 'Delete']] : []),
+                ['info', 'information-circle-outline', 'Info'],
+                ['select', 'checkmark-circle-outline', 'Select'],
+                ['delete', 'trash-outline', 'Delete'],
               ].map(([kind, icon, label]) => (
                 <Pressable key={kind} style={s.actionRow} onPress={() => act(kind, actionMsg)}>
                   <Ionicons name={icon} size={22} color={kind === 'delete' ? C.danger : C.muted} />
@@ -4749,9 +4851,9 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
       </Modal>
 
       {/* forward picker */}
-      <Modal visible={!!forwardMsg} transparent animationType="slide" onRequestClose={() => setForwardMsg(null)}>
+      <Modal visible={!!forwardMsg || !!forwardList} transparent animationType="slide" onRequestClose={() => { setForwardMsg(null); setForwardList(null); }}>
         <View style={{ flex: 1, backgroundColor: C.bg, paddingTop: TOP_INSET }}>
-          <ScreenHeader title="Forward to…" onBack={() => setForwardMsg(null)} />
+          <ScreenHeader title="Forward to…" onBack={() => { setForwardMsg(null); setForwardList(null); }} />
           <FlatList windowSize={7} initialNumToRender={12} maxToRenderPerBatch={10} removeClippedSubviews
             data={ctx.chats.filter((c) => String(c.id) !== String(chat.id) && c.type !== 'channel')}
             keyExtractor={(c) => String(c.id)}
@@ -4761,6 +4863,63 @@ function ConversationScreen({ ctx, pop, chat: initialChat }) {
             ListEmptyComponent={<EmptyState icon="arrow-redo-outline" title="No other chats" hint="Start another chat first, then forward to it." />}
           />
         </View>
+      </Modal>
+
+      {/* message info */}
+      <Modal visible={!!infoMsg} transparent animationType="fade" onRequestClose={() => setInfoMsg(null)}>
+        <Pressable style={s.modalBg} onPress={() => setInfoMsg(null)}>
+          <View style={[s.actionSheet, { width: '92%', padding: 18 }]}>
+            <Text style={{ color: C.text, fontSize: 18, fontWeight: '600', marginBottom: 12 }}>Message info</Text>
+            {!!infoMsg && (
+              <>
+                <Text style={{ color: C.muted, fontSize: 14, marginBottom: 6 }}>
+                  Sent {fmtDayLabel(infoMsg.createdAt)} at {fmtClock(infoMsg.createdAt)}
+                </Text>
+                {!!(infoMsg.editedAt || infoMsg.edited) && (
+                  <Text style={{ color: C.muted, fontSize: 14, marginBottom: 6 }}>Edited</Text>
+                )}
+                {!!infoMsg.forwarded && (
+                  <Text style={{ color: C.muted, fontSize: 14, marginBottom: 6 }}>Forwarded</Text>
+                )}
+                {(infoMsg.reactions || []).length > 0 && (
+                  <Text style={{ color: C.text, fontSize: 15, marginBottom: 6 }}>
+                    Reactions: {infoMsg.reactions.map((r) => r.emoji).join(' ')}
+                  </Text>
+                )}
+                {!infoData ? (
+                  <ActivityIndicator color={C.accent} style={{ marginVertical: 12 }} />
+                ) : (infoData.receipts || []).length === 0 ? (
+                  <Text style={{ color: C.muted, fontSize: 14 }}>No other participants.</Text>
+                ) : (infoData.receipts || []).map((r) => (
+                  <View key={r.userId} style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 6 }}>
+                    <Ionicons name={r.readAt ? 'checkmark-done' : 'checkmark'} size={18} color={r.readAt ? C.tick : C.muted} />
+                    <Text style={{ color: C.text, fontSize: 15, flex: 1 }}>{r.name || r.username || 'Participant'}</Text>
+                    <Text style={{ color: C.muted, fontSize: 13 }}>
+                      {r.readAt ? `Read ${fmtClock(r.readAt)}` : 'Delivered'}
+                    </Text>
+                  </View>
+                ))}
+              </>
+            )}
+          </View>
+        </Pressable>
+      </Modal>
+
+      {/* full emoji reaction picker */}
+      <Modal visible={!!reactPickerMsg} transparent animationType="fade" onRequestClose={() => setReactPickerMsg(null)}>
+        <Pressable style={s.modalBg} onPress={() => setReactPickerMsg(null)}>
+          <View style={[s.actionSheet, { width: '92%', maxHeight: '60%', padding: 12 }]}>
+            <Text style={{ color: C.text, fontSize: 16, fontWeight: '600', marginBottom: 8 }}>React with…</Text>
+            <ScrollView contentContainerStyle={{ flexDirection: 'row', flexWrap: 'wrap' }}>
+              {EMOJI_CATS.flatMap((c) => c[2]).filter((e, i, a) => a.indexOf(e) === i).map((e) => (
+                <Pressable key={e} style={{ width: '12.5%', alignItems: 'center', paddingVertical: 8 }}
+                  onPress={() => { const m = reactPickerMsg; setReactPickerMsg(null); act('react', m, e); }}>
+                  <Text style={{ fontSize: 28 }}>{e}</Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+          </View>
+        </Pressable>
       </Modal>
     </View>
   );

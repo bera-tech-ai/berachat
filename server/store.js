@@ -68,6 +68,7 @@ class MemoryStore {
     this.broadcasts = new Map();
     this.broadcastMembers = []; // {broadcastId,userId}
     this.starred = []; // {userId,messageId,createdAt}
+    this.messageHides = []; // {userId,messageId} delete-for-me
     this.sessions = new Map();
     this.pairCodes = new Map(); // code -> {code,userId,expiresAt,usedAt}
     this.communities = new Map();
@@ -240,27 +241,29 @@ class MemoryStore {
   async createMessage(msg) {
     const message = {
       type: 'text', body: null, mediaUrl: null, replyToId: null,
-      editedAt: null, deleted: false, pinned: false, ...msg,
+      editedAt: null, deleted: false, pinned: false, forwarded: false, ...msg,
       id: msg.id || uuid(), createdAt: msg.createdAt || nowIso(),
     };
     this.messages.set(message.id, message);
     return { ...message };
   }
   async getMessage(id) { const m = this.messages.get(id); return m ? { ...m } : null; }
-  async listMessages(chatId, { limit = 100, before = null } = {}) {
-    let list = [...this.messages.values()].filter((m) => m.chatId === chatId);
+  async listMessages(chatId, { limit = 100, before = null, viewerId = null } = {}) {
+    const hidden = viewerId ? new Set(this.messageHides.filter((h) => h.userId === viewerId).map((h) => h.messageId)) : null;
+    let list = [...this.messages.values()].filter((m) => m.chatId === chatId && !(hidden && hidden.has(m.id)));
     list.sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
     if (before) list = list.filter((m) => m.createdAt < before);
     return list.slice(-limit).map((m) => ({ ...m }));
   }
-  async lastMessage(chatId) {
-    const list = await this.listMessages(chatId, { limit: 1 });
+  async lastMessage(chatId, viewerId = null) {
+    const list = await this.listMessages(chatId, { limit: 1, viewerId });
     return list.length ? list[0] : null;
   }
   async unreadCount(chatId, userId, lastReadAt) {
     let n = 0;
     for (const m of this.messages.values()) {
       if (m.chatId !== chatId || m.senderId === userId || m.deleted) continue;
+      if (this.messageHides.some((h) => h.userId === userId && h.messageId === m.id)) continue;
       if (!lastReadAt || m.createdAt > lastReadAt) n++;
     }
     return n;
@@ -272,8 +275,19 @@ class MemoryStore {
     return { ...m };
   }
 
+  async hideMessage(userId, messageId) {
+    if (!this.messageHides.some((h) => h.userId === userId && h.messageId === messageId)) {
+      this.messageHides.push({ userId, messageId });
+    }
+    return true;
+  }
+
   /* reactions */
   async setReaction(messageId, userId, emoji) {
+    if (!emoji) {
+      this.reactions = this.reactions.filter((r) => !(r.messageId === messageId && r.userId === userId));
+      return this.listReactions(messageId);
+    }
     const i = this.reactions.findIndex((r) => r.messageId === messageId && r.userId === userId);
     if (i >= 0 && this.reactions[i].emoji === emoji) {
       this.reactions.splice(i, 1); // same emoji again = toggle off
@@ -387,6 +401,12 @@ class MemoryStore {
   }
 
   /* starred messages */
+  async setStar(userId, messageId, starred) {
+    const i = this.starred.findIndex((x) => x.userId === userId && x.messageId === messageId);
+    if (starred && i < 0) this.starred.push({ userId, messageId, createdAt: nowIso() });
+    if (!starred && i >= 0) this.starred.splice(i, 1);
+    return !!starred;
+  }
   async toggleStar(userId, messageId) {
     const i = this.starred.findIndex((x) => x.userId === userId && x.messageId === messageId);
     if (i >= 0) { this.starred.splice(i, 1); return false; }
@@ -604,6 +624,13 @@ CREATE TABLE IF NOT EXISTS berachat.reactions (
 ALTER TABLE berachat.users ADD COLUMN IF NOT EXISTS privacy JSONB NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE berachat.chat_members ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE berachat.messages ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE berachat.messages ADD COLUMN IF NOT EXISTS forwarded BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE TABLE IF NOT EXISTS berachat.message_hides (
+  user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  message_id TEXT NOT NULL REFERENCES berachat.messages(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, message_id)
+);
 CREATE TABLE IF NOT EXISTS berachat.statuses (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
@@ -814,7 +841,7 @@ const mapList = (r) => r && ({
 const mapMessage = (r) => r && ({
   id: r.id, chatId: r.chat_id, senderId: r.sender_id, type: r.type, body: r.body,
   mediaUrl: r.media_url, replyToId: r.reply_to_id, editedAt: toIso(r.edited_at),
-  deleted: !!r.deleted, pinned: !!r.pinned, createdAt: toIso(r.created_at),
+  deleted: !!r.deleted, pinned: !!r.pinned, forwarded: !!r.forwarded, createdAt: toIso(r.created_at),
 });
 const mapReaction = (r) => ({ messageId: r.message_id, userId: r.user_id, emoji: r.emoji });
 const mapStatus = (r) => r && ({
@@ -1084,10 +1111,10 @@ class PgStore {
   /* messages */
   async createMessage(msg) {
     const { rows } = await this.q(
-      `INSERT INTO berachat.messages (id, chat_id, sender_id, type, body, media_url, reply_to_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      `INSERT INTO berachat.messages (id, chat_id, sender_id, type, body, media_url, reply_to_id, forwarded)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
       [msg.id || uuid(), msg.chatId, msg.senderId, msg.type || 'text',
-       msg.body || null, msg.mediaUrl || null, msg.replyToId || null]
+       msg.body || null, msg.mediaUrl || null, msg.replyToId || null, !!msg.forwarded]
     );
     return mapMessage(rows[0]);
   }
@@ -1095,9 +1122,14 @@ class PgStore {
     const { rows } = await this.q('SELECT * FROM berachat.messages WHERE id=$1', [id]);
     return mapMessage(rows[0]) || null;
   }
-  async listMessages(chatId, { limit = 100, before = null } = {}) {
+  async listMessages(chatId, { limit = 100, before = null, viewerId = null } = {}) {
     const params = [chatId];
     let where = 'chat_id=$1';
+    if (viewerId) {
+      params.push(viewerId);
+      where += ` AND NOT EXISTS (SELECT 1 FROM berachat.message_hides h
+        WHERE h.message_id = berachat.messages.id AND h.user_id = $${params.length})`;
+    }
     if (before) { params.push(before); where += ` AND created_at < $${params.length}`; }
     params.push(limit);
     const { rows } = await this.q(
@@ -1107,15 +1139,16 @@ class PgStore {
     );
     return rows.map(mapMessage);
   }
-  async lastMessage(chatId) {
-    const list = await this.listMessages(chatId, { limit: 1 });
+  async lastMessage(chatId, viewerId = null) {
+    const list = await this.listMessages(chatId, { limit: 1, viewerId });
     return list.length ? list[0] : null;
   }
   async unreadCount(chatId, userId, lastReadAt) {
     const { rows } = await this.q(
       `SELECT COUNT(*)::int AS n FROM berachat.messages
         WHERE chat_id=$1 AND sender_id <> $2 AND deleted = FALSE
-          AND ($3::timestamptz IS NULL OR created_at > $3)`,
+          AND ($3::timestamptz IS NULL OR created_at > $3)
+          AND NOT EXISTS (SELECT 1 FROM berachat.message_hides h WHERE h.message_id = berachat.messages.id AND h.user_id = $2)`,
       [chatId, userId, lastReadAt || null]
     );
     return rows[0].n;
@@ -1135,8 +1168,20 @@ class PgStore {
     return mapMessage(rows[0]) || null;
   }
 
+  async hideMessage(userId, messageId) {
+    await this.q(
+      `INSERT INTO berachat.message_hides (user_id, message_id) VALUES ($1,$2)
+       ON CONFLICT DO NOTHING`, [userId, messageId]
+    );
+    return true;
+  }
+
   /* reactions */
   async setReaction(messageId, userId, emoji) {
+    if (!emoji) {
+      await this.q('DELETE FROM berachat.reactions WHERE message_id=$1 AND user_id=$2', [messageId, userId]);
+      return this.listReactions(messageId);
+    }
     const { rows } = await this.q(
       'SELECT emoji FROM berachat.reactions WHERE message_id=$1 AND user_id=$2', [messageId, userId]
     );
@@ -1300,6 +1345,17 @@ class PgStore {
   }
 
   /* starred messages */
+  async setStar(userId, messageId, starred) {
+    if (starred) {
+      await this.q(
+        `INSERT INTO berachat.starred (user_id, message_id) VALUES ($1,$2)
+         ON CONFLICT DO NOTHING`, [userId, messageId]
+      );
+    } else {
+      await this.q('DELETE FROM berachat.starred WHERE user_id=$1 AND message_id=$2', [userId, messageId]);
+    }
+    return !!starred;
+  }
   async toggleStar(userId, messageId) {
     const { rowCount } = await this.q(
       'DELETE FROM berachat.starred WHERE user_id=$1 AND message_id=$2', [userId, messageId]
