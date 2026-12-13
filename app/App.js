@@ -7,7 +7,7 @@ import {
 import { StatusBar } from 'expo-status-bar';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
-import * as Clipboard from 'expo-clipboard';
+import { Share } from 'react-native';
 import { AudioModule, RecordingPresets, setAudioModeAsync, useAudioPlayer, useAudioRecorder } from 'expo-audio';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 
@@ -646,7 +646,7 @@ function ConversationScreen({ api, me, chat, wsEvent, typingUsers, presence, sen
     setActionMsg(null);
     try {
       if (kind === 'reply') setReplyTo(msg);
-      else if (kind === 'copy') await Clipboard.setStringAsync(msg.body || '');
+      else if (kind === 'copy') await Share.share({ message: msg.body || '' });
       else if (kind === 'edit') { setEditing(msg); setText(msg.body || ''); }
       else if (kind === 'react') {
         await api.post(`/api/messages/${msg.id}/react`, { emoji });
