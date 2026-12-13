@@ -834,7 +834,7 @@ class PgStore {
   async getUsersByIds(ids) {
     const uniq = [...new Set(ids.filter(Boolean))];
     if (!uniq.length) return new Map();
-    const { rows } = await this.q('SELECT * FROM berachat.users WHERE id = ANY($1::uuid[])', [uniq]);
+    const { rows } = await this.q('SELECT * FROM berachat.users WHERE id = ANY($1::text[])', [uniq]);
     return new Map(rows.map((r) => { const u = mapUser(r); return [u.id, u]; }));
   }
   async getUserByUsername(username) {
