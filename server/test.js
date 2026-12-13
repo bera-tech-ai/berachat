@@ -10,6 +10,7 @@
  * Exit code 0 = all passed.
  */
 const { spawn } = require('child_process');
+const crypto = require('crypto');
 const http = require('http');
 const WebSocket = require('ws');
 
@@ -24,13 +25,14 @@ function check(name, cond, extra = '') {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function api(method, pathName, { token, body, raw, contentType } = {}) {
+async function api(method, pathName, { token, body, raw, contentType, headers } = {}) {
   const res = await fetch(BASE + pathName, {
     method,
     headers: {
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(contentType ? { 'Content-Type': contentType } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(headers || {}),
     },
     body: raw !== undefined ? raw : body !== undefined ? JSON.stringify(body) : undefined,
   });
@@ -511,6 +513,280 @@ async function main() {
     await api('PATCH', '/api/me', {
       token: aTok, body: { privacy: { photo: 'everyone', about: 'everyone', lastSeen: 'everyone' } },
     });
+
+    /* ---- v1.2.0: upload sniffing (octet-stream / empty / ext hint) ---- */
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 74, 70, 73, 70, 0, 1, 2, 3]);
+    const octetJpeg = await api('POST', '/api/upload', {
+      token: aTok, raw: jpeg, contentType: 'application/octet-stream',
+    });
+    check('octet-stream JPEG sniffed -> .jpg + mime', octetJpeg.status === 201
+      && /\.jpg$/.test(octetJpeg.json.url) && octetJpeg.json.mime === 'image/jpeg',
+      JSON.stringify(octetJpeg.json));
+    const octetMp4 = await api('POST', '/api/upload', {
+      token: aTok, raw: Buffer.from([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109]),
+      contentType: 'application/octet-stream',
+    });
+    check('octet-stream MP4 (ftyp) sniffed -> .mp4', octetMp4.status === 201
+      && /\.mp4$/.test(octetMp4.json.url) && octetMp4.json.mime === 'video/mp4',
+      JSON.stringify(octetMp4.json));
+    const octetM4a = await api('POST', '/api/upload', {
+      token: aTok, raw: Buffer.from([0, 0, 0, 24, 102, 116, 121, 112, 77, 52, 65, 32]),
+      contentType: 'application/octet-stream',
+    });
+    check('octet-stream M4A (ftypM4A) sniffed -> .m4a', octetM4a.status === 201
+      && /\.m4a$/.test(octetM4a.json.url) && octetM4a.json.mime === 'audio/mp4',
+      JSON.stringify(octetM4a.json));
+    const extHint = await api('POST', '/api/upload?ext=mp3', {
+      token: aTok, raw: Buffer.from([1, 2, 3, 4, 5]), contentType: 'application/octet-stream',
+    });
+    check('?ext=mp3 hint accepted for unknown bytes', extHint.status === 201
+      && /\.mp3$/.test(extHint.json.url) && extHint.json.mime === 'audio/mpeg',
+      JSON.stringify(extHint.json));
+    const headerHint = await api('POST', '/api/upload', {
+      token: aTok, raw: Buffer.from([9, 9, 9, 9]), contentType: 'application/octet-stream',
+      headers: { 'X-File-Ext': 'webp' },
+    });
+    check('X-File-Ext header hint accepted', headerHint.status === 201
+      && /\.webp$/.test(headerHint.json.url), JSON.stringify(headerHint.json));
+    const unknownOctet = await api('POST', '/api/upload', {
+      token: aTok, raw: Buffer.from('definitely not media'), contentType: 'application/octet-stream',
+    });
+    check('unknown octet-stream rejected 415', unknownOctet.status === 415);
+
+    /* ---- v1.2.0: profile links + statusText ---- */
+    const profLinks = await api('PATCH', '/api/me', {
+      token: aTok,
+      body: {
+        links: [
+          { label: 'Website', url: 'https://example.com' },
+          { label: 'Bad', url: 'javascript:alert(1)' },
+          { url: 'https://beratech.example' },
+        ],
+        statusText: 'Building BeraChat',
+      },
+    });
+    check('PATCH links + statusText (bad url dropped)', profLinks.status === 200
+      && profLinks.json.user.links.length === 2
+      && profLinks.json.user.links[0].label === 'Website'
+      && profLinks.json.user.statusText === 'Building BeraChat',
+      JSON.stringify(profLinks.json.user));
+    const searchAlice3 = await api('GET', '/api/users/search?q=alice', { token: bTok });
+    const aliceLinks = searchAlice3.json.users.find((u) => u.id === aId);
+    check('links/statusText visible on publicUser', aliceLinks.links.length === 2
+      && aliceLinks.statusText === 'Building BeraChat');
+
+    /* ---- v1.2.0: favourite chats ---- */
+    const fav = await api('POST', `/api/chats/${dmId}/favourite`, { token: bTok, body: { favourite: true } });
+    check('favourite chat on', fav.status === 200 && fav.json.favourite === true);
+    const bobChatsFav = await api('GET', '/api/chats', { token: bTok });
+    check('GET /api/chats favourite flag', bobChatsFav.json.chats.find((c) => c.id === dmId).favourite === true);
+    const aliceChatsFav = await api('GET', '/api/chats', { token: aTok });
+    check('favourite is per-user', aliceChatsFav.json.chats.find((c) => c.id === dmId).favourite === false);
+
+    /* ---- v1.2.0: read-all ---- */
+    await api('POST', `/api/chats/${dmId}/messages`, {
+      token: bTok, body: { type: 'text', body: 'Unread for alice' },
+    });
+    const aliceBefore = await api('GET', '/api/chats', { token: aTok });
+    check('alice has unread before read-all',
+      aliceBefore.json.chats.find((c) => c.id === dmId).unreadCount >= 1);
+    const readAll = await api('POST', '/api/chats/read-all', { token: aTok, body: {} });
+    check('POST /api/chats/read-all ok', readAll.status === 200 && readAll.json.ok === true,
+      JSON.stringify(readAll.json));
+    const aliceAfter = await api('GET', '/api/chats', { token: aTok });
+    check('all unread cleared by read-all',
+      aliceAfter.json.chats.every((c) => c.unreadCount === 0),
+      JSON.stringify(aliceAfter.json.chats.map((c) => c.unreadCount)));
+
+    /* ---- v1.2.0: communities ---- */
+    const comm = await api('POST', '/api/communities', {
+      token: aTok, body: { name: 'Bera Tech', description: 'Builders' },
+    });
+    check('create community + announcement group', comm.status === 201
+      && comm.json.community.name === 'Bera Tech'
+      && comm.json.community.joined === true
+      && comm.json.community.role === 'admin'
+      && comm.json.community.memberCount === 1
+      && comm.json.community.groupCount === 1
+      && comm.json.community.groups[0].announcement === true
+      && !!comm.json.community.announcementChatId, JSON.stringify(comm.json));
+    const commId = comm.json.community.id;
+    const bobCommList = await api('GET', '/api/communities', { token: bTok });
+    const bobSeesComm = bobCommList.json.communities.find((c) => c.id === commId);
+    check('community discoverable, not joined', !!bobSeesComm && bobSeesComm.joined === false
+      && bobSeesComm.memberCount === 1 && bobSeesComm.groupCount === 1);
+    const bobJoin = await api('POST', `/api/communities/${commId}/join`, { token: bTok, body: {} });
+    check('join community (memberCount 2)', bobJoin.status === 200
+      && bobJoin.json.community.joined === true
+      && bobJoin.json.community.memberCount === 2
+      && bobJoin.json.community.members.length === 2, JSON.stringify(bobJoin.json.community));
+    const bobChatsComm = await api('GET', '/api/chats', { token: bTok });
+    check('joining community joins announcement group',
+      bobChatsComm.json.chats.some((c) => c.id === comm.json.community.announcementChatId
+        && c.communityId === commId && c.announcement === true));
+    const commGroup = await api('POST', `/api/communities/${commId}/groups`, {
+      token: aTok, body: { name: 'General Chat' },
+    });
+    check('create group inside community (members added)', commGroup.status === 201
+      && commGroup.json.chat.type === 'group'
+      && commGroup.json.chat.communityId === commId
+      && commGroup.json.chat.memberCount === 2
+      && commGroup.json.community.groupCount === 2, JSON.stringify(commGroup.json));
+    const bobOwnGroup = await api('POST', '/api/groups', {
+      token: bTok, body: { name: 'Bob Group', memberIds: [] },
+    });
+    const attach = await api('POST', `/api/communities/${commId}/groups`, {
+      token: bTok, body: { groupId: bobOwnGroup.json.chat.id },
+    });
+    check('attach existing group I admin', attach.status === 200
+      && attach.json.chat.communityId === commId
+      && attach.json.community.groupCount === 3, JSON.stringify(attach.json));
+    const attachBad = await api('POST', `/api/communities/${commId}/groups`, {
+      token: cTok, body: { groupId: commGroup.json.chat.id },
+    });
+    check('non-member cannot attach group 403', attachBad.status === 403);
+    const commDetail = await api('GET', `/api/communities/${commId}`, { token: bTok });
+    check('community detail groups + members', commDetail.status === 200
+      && commDetail.json.community.groups.length === 3
+      && commDetail.json.community.groups.every((g) => g.chatId && g.title)
+      && commDetail.json.community.members.length === 2);
+
+    /* ---- v1.2.0: linked devices + pair code ---- */
+    const aliceLogin2 = await api('POST', '/api/login', {
+      body: { username: 'alice', password: 'alicepass', deviceName: 'Alice Phone' },
+    });
+    check('login records device', aliceLogin2.status === 200
+      && aliceLogin2.json.device && aliceLogin2.json.device.name === 'Alice Phone');
+    const devices1 = await api('GET', '/api/devices', { token: aliceLogin2.json.token });
+    check('GET /api/devices lists sessions + current flag', devices1.status === 200
+      && devices1.json.devices.length >= 2
+      && devices1.json.devices.some((d) => d.name === 'Alice Phone' && d.current === true)
+      && devices1.json.devices.every((d) => d.createdAt && d.lastActive),
+      JSON.stringify(devices1.json));
+    const pair = await api('POST', '/api/devices/pair-code', { token: aTok, body: {} });
+    check('pair-code shape XXXX-XXXX + expiry', pair.status === 201
+      && /^[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(pair.json.code)
+      && new Date(pair.json.expiresAt) > new Date(), JSON.stringify(pair.json));
+    const linked = await api('POST', '/api/auth/link', {
+      body: { code: pair.json.code, deviceName: 'Alice Tablet' },
+    });
+    check('link device with pair code', linked.status === 200 && !!linked.json.token
+      && linked.json.user.id === aId && linked.json.device.name === 'Alice Tablet',
+      JSON.stringify(linked.json));
+    const tabletMe = await api('GET', '/api/me', { token: linked.json.token });
+    check('linked device token works', tabletMe.status === 200 && tabletMe.json.user.id === aId);
+    const pairReuse = await api('POST', '/api/auth/link', {
+      body: { code: pair.json.code, deviceName: 'Copycat' },
+    });
+    check('pair code is single-use 401', pairReuse.status === 401);
+    const pairBad = await api('POST', '/api/auth/link', { body: { code: 'ZZZZ-ZZZZ' } });
+    check('bad pair code 401', pairBad.status === 401);
+    const devices2 = await api('GET', '/api/devices', { token: aTok });
+    const tablet = devices2.json.devices.find((d) => d.name === 'Alice Tablet');
+    check('linked device listed', !!tablet);
+    const revoke = await api('DELETE', `/api/devices/${tablet.id}`, { token: aTok });
+    check('revoke linked device', revoke.status === 200 && revoke.json.ok === true);
+    const tabletMe2 = await api('GET', '/api/me', { token: linked.json.token });
+    check('revoked device token rejected 401', tabletMe2.status === 401);
+    const devices3 = await api('GET', '/api/devices', { token: aTok });
+    check('revoked device no longer listed', !devices3.json.devices.some((d) => d.id === tablet.id));
+    // Legacy token (no sid) still valid — hand-signed with the test secret.
+    const legacyHeader = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+    const legacyPayload = Buffer.from(JSON.stringify({
+      sub: aId, iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 3600,
+    })).toString('base64url');
+    const legacySig = crypto.createHmac('sha256', 'test-secret')
+      .update(`${legacyHeader}.${legacyPayload}`).digest('base64url');
+    const legacyMe = await api('GET', '/api/me', { token: `${legacyHeader}.${legacyPayload}.${legacySig}` });
+    check('legacy token without session still valid', legacyMe.status === 200);
+
+    /* ---- v1.2.0: events ---- */
+    const startsAt = new Date(Date.now() + 86400000).toISOString();
+    const event = await api('POST', '/api/events', {
+      token: aTok, body: { title: 'Launch Party', description: 'BeraChat v1.2', startsAt, chatId: dmId },
+    });
+    check('create event', event.status === 201 && event.json.event.title === 'Launch Party'
+      && event.json.event.chatId === dmId, JSON.stringify(event.json));
+    const eventId = event.json.event.id;
+    const bobEvents = await api('GET', '/api/events', { token: bTok });
+    check('chat member sees event', bobEvents.json.events.some((e) => e.id === eventId));
+    const carolEvents = await api('GET', '/api/events', { token: cTok });
+    check('non-member does not see event', !carolEvents.json.events.some((e) => e.id === eventId));
+    const rsvp = await api('POST', `/api/events/${eventId}/rsvp`, { token: bTok, body: { status: 'going' } });
+    check('rsvp going + counts', rsvp.status === 200 && rsvp.json.event.myRsvp === 'going'
+      && rsvp.json.event.rsvpCounts.going === 1, JSON.stringify(rsvp.json));
+    const rsvpBad = await api('POST', `/api/events/${eventId}/rsvp`, { token: bTok, body: { status: 'sure' } });
+    check('bad rsvp status 400', rsvpBad.status === 400);
+    const rsvpCarol = await api('POST', `/api/events/${eventId}/rsvp`, { token: cTok, body: { status: 'going' } });
+    check('uninvited rsvp 403', rsvpCarol.status === 403);
+
+    /* ---- v1.2.0: call links + log ---- */
+    const callLink = await api('POST', '/api/calls/link', { token: aTok, body: { type: 'video' } });
+    check('call link', callLink.status === 201 && !!callLink.json.code
+      && callLink.json.url === `berachat://call/${callLink.json.code}`
+      && callLink.json.type === 'video', JSON.stringify(callLink.json));
+    const callLog = await api('POST', '/api/calls/log', {
+      token: aTok,
+      body: { peerId: bId, type: 'video', direction: 'outgoing', status: 'completed', durationSec: 125 },
+    });
+    check('call log create', callLog.status === 201 && callLog.json.call.durationSec === 125
+      && callLog.json.call.peer && callLog.json.call.peer.id === bId, JSON.stringify(callLog.json));
+    const callList = await api('GET', '/api/calls', { token: aTok });
+    check('call log list', callList.status === 200 && callList.json.calls.length === 1
+      && callList.json.calls[0].peerId === bId);
+    const bobCalls = await api('GET', '/api/calls', { token: bTok });
+    check('call log is per-user', bobCalls.json.calls.length === 0);
+
+    /* ---- v1.2.0: lists ---- */
+    const list = await api('POST', '/api/lists', {
+      token: bTok, body: { name: 'Work', chatIds: [dmId, 'not-a-chat'] },
+    });
+    check('create list (non-member chats filtered)', list.status === 201
+      && list.json.list.name === 'Work'
+      && list.json.list.chatIds.length === 1
+      && list.json.list.chats[0].id === dmId, JSON.stringify(list.json));
+    const lists = await api('GET', '/api/lists', { token: bTok });
+    const favList = lists.json.lists.find((l) => l.id === 'favourites');
+    check('lists include built-in Favourites + custom', !!favList && favList.system === true
+      && favList.chatIds.includes(dmId)
+      && lists.json.lists.some((l) => l.id === list.json.list.id), JSON.stringify(lists.json));
+    const delFavList = await api('DELETE', '/api/lists/favourites', { token: bTok });
+    check('Favourites list cannot be deleted 400', delFavList.status === 400);
+    const delListOther = await api('DELETE', `/api/lists/${list.json.list.id}`, { token: aTok });
+    check('non-owner delete list 404', delListOther.status === 404);
+    const delList = await api('DELETE', `/api/lists/${list.json.list.id}`, { token: bTok });
+    check('delete own list', delList.status === 200 && delList.json.ok === true);
+    const unfav = await api('POST', `/api/chats/${dmId}/favourite`, { token: bTok, body: { favourite: false } });
+    check('unfavourite chat', unfav.status === 200 && unfav.json.favourite === false);
+
+    /* ---- speed: pagination + chats payload ---- */
+    const page1 = await api('GET', `/api/chats/${dmId}/messages?limit=2`, { token: aTok });
+    check('messages pagination limit=2 (latest page)', page1.status === 200
+      && page1.json.messages.length === 2, JSON.stringify(page1.json.messages.length));
+    const page2 = await api('GET',
+      `/api/chats/${dmId}/messages?limit=2&before=${encodeURIComponent(page1.json.messages[0].createdAt)}`,
+      { token: aTok });
+    check('messages pagination before= cursor', page2.status === 200
+      && page2.json.messages.length >= 1
+      && page2.json.messages.every((m) => m.createdAt < page1.json.messages[0].createdAt),
+      JSON.stringify(page2.json.messages.map((m) => m.createdAt)));
+    const chatsPayload = await api('GET', '/api/chats', { token: aTok });
+    check('chats payload: lastMessage only, no message arrays',
+      chatsPayload.json.chats.every((c) => !('messages' in c)
+        && (c.lastMessage === null || typeof c.lastMessage === 'object')));
+    check('pagination hasMore/nextBefore', page1.json.hasMore === true && !!page1.json.nextBefore);
+    const gzipRes = await fetch(`${BASE}/api/chats`, {
+      headers: { Authorization: `Bearer ${aTok}`, 'Accept-Encoding': 'gzip' },
+    });
+    const gzipBody = await gzipRes.json();
+    check('gzip JSON when accepted', gzipRes.headers.get('content-encoding') === 'gzip'
+      && Array.isArray(gzipBody.chats), gzipRes.headers.get('content-encoding'));
+    const rangeRes = await fetch(BASE + octetJpeg.json.url, { headers: { Range: 'bytes=0-3' } });
+    check('media range request 206 + cache headers', rangeRes.status === 206
+      && (await rangeRes.arrayBuffer()).byteLength === 4
+      && /immutable/.test(rangeRes.headers.get('cache-control') || '')
+      && !!rangeRes.headers.get('etag'),
+      `${rangeRes.status} ${rangeRes.headers.get('cache-control')}`);
 
     /* video upload (for video status) */
     const vidUpload = await api('POST', '/api/upload', {

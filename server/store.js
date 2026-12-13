@@ -9,9 +9,21 @@
  * IDs are app-generated UUID strings and timestamps are ISO strings at this
  * boundary, so both stores return identical shapes:
  *   user    {id, username, passwordHash, phone, name, about, photoUrl,
- *            isSystem, lastSeenAt, createdAt, privacy{lastSeen,photo,about}}
- *   chat    {id, type, name, description, ownerId, createdAt}
- *   member  {chatId, userId, role, archived, muted, pinned, lastReadAt, joinedAt}
+ *            isSystem, lastSeenAt, createdAt, privacy{lastSeen,photo,about},
+ *            links[{label,url}], statusText}
+ *   chat    {id, type, name, description, ownerId, createdAt,
+ *            communityId, announcement}
+ *   member  {chatId, userId, role, archived, muted, pinned, favourite,
+ *            lastReadAt, joinedAt}
+ *   session {id, userId, name, createdAt, lastActive, revoked}
+ *   pairCode{code, userId, expiresAt, usedAt}
+ *   community {id, name, description, ownerId, createdAt}
+ *   communityMember {communityId, userId, role, joinedAt}
+ *   event   {id, creatorId, title, description, startsAt, chatId, createdAt}
+ *   eventRsvp {eventId, userId, status}
+ *   callLink{code, creatorId, type, createdAt}
+ *   callLog {id, userId, peerId, type, direction, status, durationSec, createdAt}
+ *   list    {id, ownerId, name, chatIds, createdAt}
  *   message {id, chatId, senderId, type, body, mediaUrl, replyToId,
  *            editedAt, deleted, pinned, createdAt}
  *   reaction{messageId, userId, emoji}
@@ -56,14 +68,25 @@ class MemoryStore {
     this.broadcasts = new Map();
     this.broadcastMembers = []; // {broadcastId,userId}
     this.starred = []; // {userId,messageId,createdAt}
+    this.sessions = new Map();
+    this.pairCodes = new Map(); // code -> {code,userId,expiresAt,usedAt}
+    this.communities = new Map();
+    this.communityMembers = []; // {communityId,userId,role,joinedAt}
+    this.events = new Map();
+    this.eventRsvps = []; // {eventId,userId,status}
+    this.callLinks = new Map();
+    this.callLogs = new Map();
+    this.lists = new Map();
   }
 
   async init() {}
 
   /* users */
   async createUser(u) {
-    const user = { about: '', photoUrl: null, isSystem: false, lastSeenAt: null, ...u, id: u.id || uuid(), createdAt: u.createdAt || nowIso() };
+    const user = { about: '', photoUrl: null, isSystem: false, lastSeenAt: null, links: [], statusText: '', ...u, id: u.id || uuid(), createdAt: u.createdAt || nowIso() };
     user.privacy = normalizePrivacy(u.privacy);
+    if (!Array.isArray(user.links)) user.links = [];
+    if (typeof user.statusText !== 'string') user.statusText = '';
     this.users.set(user.id, user);
     return { ...user };
   }
@@ -95,7 +118,8 @@ class MemoryStore {
 
   /* chats + members */
   async createChat(c) {
-    const chat = { name: null, description: null, ownerId: null, ...c, id: c.id || uuid(), createdAt: c.createdAt || nowIso() };
+    const chat = { name: null, description: null, ownerId: null, communityId: null, announcement: false, ...c, id: c.id || uuid(), createdAt: c.createdAt || nowIso() };
+    chat.announcement = !!chat.announcement;
     this.chats.set(chat.id, chat);
     return { ...chat };
   }
@@ -103,7 +127,7 @@ class MemoryStore {
   async addMember(chatId, userId, role = 'member') {
     let m = this.members.find((x) => x.chatId === chatId && x.userId === userId);
     if (!m) {
-      m = { chatId, userId, role, archived: false, muted: false, pinned: false, lastReadAt: null, joinedAt: nowIso() };
+      m = { chatId, userId, role, archived: false, muted: false, pinned: false, favourite: false, lastReadAt: null, joinedAt: nowIso() };
       this.members.push(m);
     }
     return { ...m };
@@ -134,8 +158,29 @@ class MemoryStore {
     if (fields.archived !== undefined) m.archived = !!fields.archived;
     if (fields.muted !== undefined) m.muted = !!fields.muted;
     if (fields.pinned !== undefined) m.pinned = !!fields.pinned;
+    if (fields.favourite !== undefined) m.favourite = !!fields.favourite;
     if (fields.lastReadAt !== undefined) m.lastReadAt = fields.lastReadAt;
     return { ...m };
+  }
+  async markAllRead(userId, readAt = nowIso()) {
+    let count = 0;
+    for (const m of this.members) {
+      if (m.userId === userId) { m.lastReadAt = readAt; count++; }
+    }
+    return count;
+  }
+  async setChatCommunity(chatId, communityId, announcement = false) {
+    const c = this.chats.get(chatId);
+    if (!c) return null;
+    c.communityId = communityId;
+    c.announcement = !!announcement;
+    return { ...c };
+  }
+  async listCommunityChats(communityId) {
+    return [...this.chats.values()]
+      .filter((c) => c.communityId === communityId)
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))
+      .map((c) => ({ ...c }));
   }
 
   /* messages */
@@ -306,6 +351,140 @@ class MemoryStore {
       .filter((x) => x.userId === userId && (!set || set.has(x.messageId)))
       .map((x) => x.messageId);
   }
+
+  /* sessions / linked devices */
+  async createSession(s) {
+    const session = {
+      name: 'Phone', revoked: false, ...s,
+      id: s.id || uuid(), createdAt: s.createdAt || nowIso(),
+      lastActive: s.lastActive || s.createdAt || nowIso(),
+    };
+    this.sessions.set(session.id, session);
+    return { ...session };
+  }
+  async getSession(id) { const s = this.sessions.get(id); return s ? { ...s } : null; }
+  async listSessions(userId) {
+    return [...this.sessions.values()]
+      .filter((s) => s.userId === userId && !s.revoked)
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))
+      .map((s) => ({ ...s }));
+  }
+  async revokeSession(id, userId) {
+    const s = this.sessions.get(id);
+    if (!s || s.userId !== userId || s.revoked) return null;
+    s.revoked = true;
+    return { ...s };
+  }
+  async touchSession(id, at = nowIso()) {
+    const s = this.sessions.get(id);
+    if (s && !s.revoked) s.lastActive = at;
+    return s ? { ...s } : null;
+  }
+
+  /* pair codes */
+  async createPairCode(p) {
+    const pair = { usedAt: null, ...p, createdAt: p.createdAt || nowIso() };
+    this.pairCodes.set(pair.code, pair);
+    return { ...pair };
+  }
+  async getPairCode(code) { const p = this.pairCodes.get(code); return p ? { ...p } : null; }
+  /** Atomically claim a code: returns the pair only if unused + unexpired. */
+  async claimPairCode(code, at = nowIso()) {
+    const p = this.pairCodes.get(code);
+    if (!p || p.usedAt || p.expiresAt <= at) return null;
+    p.usedAt = at;
+    return { ...p };
+  }
+
+  /* communities */
+  async createCommunity(c) {
+    const community = { description: null, ...c, id: c.id || uuid(), createdAt: c.createdAt || nowIso() };
+    this.communities.set(community.id, community);
+    return { ...community };
+  }
+  async getCommunity(id) { const c = this.communities.get(id); return c ? { ...c } : null; }
+  async listCommunities() {
+    return [...this.communities.values()]
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))
+      .map((c) => ({ ...c }));
+  }
+  async addCommunityMember(communityId, userId, role = 'member') {
+    let m = this.communityMembers.find((x) => x.communityId === communityId && x.userId === userId);
+    if (!m) {
+      m = { communityId, userId, role, joinedAt: nowIso() };
+      this.communityMembers.push(m);
+    }
+    return { ...m };
+  }
+  async getCommunityMember(communityId, userId) {
+    const m = this.communityMembers.find((x) => x.communityId === communityId && x.userId === userId);
+    return m ? { ...m } : null;
+  }
+  async getCommunityMembers(communityId) {
+    return this.communityMembers.filter((m) => m.communityId === communityId).map((m) => ({ ...m }));
+  }
+
+  /* events */
+  async createEvent(e) {
+    const event = { description: null, chatId: null, ...e, id: e.id || uuid(), createdAt: e.createdAt || nowIso() };
+    this.events.set(event.id, event);
+    return { ...event };
+  }
+  async getEvent(id) { const e = this.events.get(id); return e ? { ...e } : null; }
+  async listVisibleEvents(userId) {
+    const myChats = new Set(this.members.filter((m) => m.userId === userId).map((m) => m.chatId));
+    return [...this.events.values()]
+      .filter((e) => e.creatorId === userId || (e.chatId && myChats.has(e.chatId)))
+      .sort((a, b) => (a.startsAt < b.startsAt ? -1 : a.startsAt > b.startsAt ? 1 : 0))
+      .map((e) => ({ ...e }));
+  }
+  async setEventRsvp(eventId, userId, status) {
+    let r = this.eventRsvps.find((x) => x.eventId === eventId && x.userId === userId);
+    if (!r) { r = { eventId, userId, status }; this.eventRsvps.push(r); }
+    else r.status = status;
+    return { ...r };
+  }
+  async listEventRsvps(eventId) {
+    return this.eventRsvps.filter((r) => r.eventId === eventId).map((r) => ({ ...r }));
+  }
+
+  /* calls */
+  async createCallLink(l) {
+    const link = { ...l, createdAt: l.createdAt || nowIso() };
+    this.callLinks.set(link.code, link);
+    return { ...link };
+  }
+  async getCallLink(code) { const l = this.callLinks.get(code); return l ? { ...l } : null; }
+  async createCallLog(l) {
+    const log = { peerId: null, durationSec: 0, ...l, id: l.id || uuid(), createdAt: l.createdAt || nowIso() };
+    this.callLogs.set(log.id, log);
+    return { ...log };
+  }
+  async listCallLogs(userId, limit = 100) {
+    return [...this.callLogs.values()]
+      .filter((l) => l.userId === userId)
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+      .slice(0, limit).map((l) => ({ ...l }));
+  }
+
+  /* chat lists */
+  async createList(l) {
+    const list = { chatIds: [], ...l, id: l.id || uuid(), createdAt: l.createdAt || nowIso() };
+    list.chatIds = [...new Set(list.chatIds || [])];
+    this.lists.set(list.id, list);
+    return { ...list, chatIds: [...list.chatIds] };
+  }
+  async getList(id) {
+    const l = this.lists.get(id);
+    return l ? { ...l, chatIds: [...l.chatIds] } : null;
+  }
+  async listLists(ownerId) {
+    return [...this.lists.values()]
+      .filter((l) => l.ownerId === ownerId)
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))
+      .map((l) => ({ ...l, chatIds: [...l.chatIds] }));
+  }
+  async deleteList(id) { return this.lists.delete(id); }
 }
 
 /* ------------------------------------------------------------------ */
@@ -413,6 +592,90 @@ CREATE TABLE IF NOT EXISTS berachat.blocks (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (blocker_id, blocked_id)
 );
+-- v1.2.0: profile links/status, favourites, communities, devices, events,
+-- call links/log, chat lists. All additive; safe on existing databases.
+ALTER TABLE berachat.users ADD COLUMN IF NOT EXISTS links JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE berachat.users ADD COLUMN IF NOT EXISTS status_text TEXT NOT NULL DEFAULT '';
+ALTER TABLE berachat.chat_members ADD COLUMN IF NOT EXISTS favourite BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE TABLE IF NOT EXISTS berachat.communities (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT,
+  owner_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS berachat.community_members (
+  community_id TEXT NOT NULL REFERENCES berachat.communities(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL DEFAULT 'member',
+  joined_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (community_id, user_id)
+);
+ALTER TABLE berachat.chats ADD COLUMN IF NOT EXISTS community_id TEXT REFERENCES berachat.communities(id) ON DELETE SET NULL;
+ALTER TABLE berachat.chats ADD COLUMN IF NOT EXISTS announcement BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX IF NOT EXISTS berachat_chats_community_idx
+  ON berachat.chats (community_id, created_at);
+CREATE TABLE IF NOT EXISTS berachat.sessions (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL DEFAULT 'Phone',
+  revoked BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_active TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS berachat_sessions_user_idx
+  ON berachat.sessions (user_id, created_at);
+CREATE TABLE IF NOT EXISTS berachat.pair_codes (
+  code TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS berachat.events (
+  id TEXT PRIMARY KEY,
+  creator_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  description TEXT,
+  starts_at TIMESTAMPTZ NOT NULL,
+  chat_id TEXT REFERENCES berachat.chats(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS berachat_events_starts_idx
+  ON berachat.events (starts_at);
+CREATE TABLE IF NOT EXISTS berachat.event_rsvps (
+  event_id TEXT NOT NULL REFERENCES berachat.events(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  status TEXT NOT NULL CHECK (status IN ('going','maybe','declined')),
+  PRIMARY KEY (event_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS berachat.call_links (
+  code TEXT PRIMARY KEY,
+  creator_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  type TEXT NOT NULL DEFAULT 'audio' CHECK (type IN ('audio','video')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS berachat.call_logs (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  peer_id TEXT,
+  type TEXT NOT NULL DEFAULT 'audio',
+  direction TEXT NOT NULL DEFAULT 'outgoing',
+  status TEXT NOT NULL DEFAULT 'completed',
+  duration_sec INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS berachat_call_logs_user_idx
+  ON berachat.call_logs (user_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS berachat.lists (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL REFERENCES berachat.users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  chat_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS berachat_lists_owner_idx
+  ON berachat.lists (owner_id, created_at);
 `;
 
 const mapUser = (r) => r && ({
@@ -420,14 +683,50 @@ const mapUser = (r) => r && ({
   name: r.name, about: r.about || '', photoUrl: r.photo_url, isSystem: !!r.is_system,
   lastSeenAt: toIso(r.last_seen_at), createdAt: toIso(r.created_at),
   privacy: normalizePrivacy(r.privacy || {}),
+  links: Array.isArray(r.links) ? r.links : [],
+  statusText: r.status_text || '',
 });
 const mapChat = (r) => r && ({
   id: r.id, type: r.type, name: r.name, description: r.description,
   ownerId: r.owner_id, createdAt: toIso(r.created_at),
+  communityId: r.community_id || null, announcement: !!r.announcement,
 });
 const mapMember = (r) => r && ({
   chatId: r.chat_id, userId: r.user_id, role: r.role, archived: !!r.archived,
-  muted: !!r.muted, pinned: !!r.pinned, lastReadAt: toIso(r.last_read_at), joinedAt: toIso(r.joined_at),
+  muted: !!r.muted, pinned: !!r.pinned, favourite: !!r.favourite,
+  lastReadAt: toIso(r.last_read_at), joinedAt: toIso(r.joined_at),
+});
+const mapSession = (r) => r && ({
+  id: r.id, userId: r.user_id, name: r.name, revoked: !!r.revoked,
+  createdAt: toIso(r.created_at), lastActive: toIso(r.last_active),
+});
+const mapPairCode = (r) => r && ({
+  code: r.code, userId: r.user_id, expiresAt: toIso(r.expires_at),
+  usedAt: toIso(r.used_at), createdAt: toIso(r.created_at),
+});
+const mapCommunity = (r) => r && ({
+  id: r.id, name: r.name, description: r.description,
+  ownerId: r.owner_id, createdAt: toIso(r.created_at),
+});
+const mapCommunityMember = (r) => r && ({
+  communityId: r.community_id, userId: r.user_id, role: r.role, joinedAt: toIso(r.joined_at),
+});
+const mapEvent = (r) => r && ({
+  id: r.id, creatorId: r.creator_id, title: r.title, description: r.description,
+  startsAt: toIso(r.starts_at), chatId: r.chat_id || null, createdAt: toIso(r.created_at),
+});
+const mapCallLink = (r) => r && ({
+  code: r.code, creatorId: r.creator_id, type: r.type, createdAt: toIso(r.created_at),
+});
+const mapCallLog = (r) => r && ({
+  id: r.id, userId: r.user_id, peerId: r.peer_id || null, type: r.type,
+  direction: r.direction, status: r.status, durationSec: r.duration_sec || 0,
+  createdAt: toIso(r.created_at),
+});
+const mapList = (r) => r && ({
+  id: r.id, ownerId: r.owner_id, name: r.name,
+  chatIds: Array.isArray(r.chat_ids) ? r.chat_ids : [],
+  createdAt: toIso(r.created_at),
 });
 const mapMessage = (r) => r && ({
   id: r.id, chatId: r.chat_id, senderId: r.sender_id, type: r.type, body: r.body,
@@ -467,10 +766,11 @@ class PgStore {
   /* users */
   async createUser(u) {
     const { rows } = await this.q(
-      `INSERT INTO berachat.users (id, username, password_hash, phone, name, about, photo_url, is_system, privacy)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+      `INSERT INTO berachat.users (id, username, password_hash, phone, name, about, photo_url, is_system, privacy, links, status_text)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
       [u.id || uuid(), u.username, u.passwordHash, u.phone || null, u.name || null,
-       u.about || '', u.photoUrl || null, !!u.isSystem, JSON.stringify(normalizePrivacy(u.privacy))]
+       u.about || '', u.photoUrl || null, !!u.isSystem, JSON.stringify(normalizePrivacy(u.privacy)),
+       JSON.stringify(Array.isArray(u.links) ? u.links : []), u.statusText || '']
     );
     return mapUser(rows[0]);
   }
@@ -503,12 +803,14 @@ class PgStore {
     return rows.map(mapUser);
   }
   async updateUser(id, fields) {
-    const cols = { name: 'name', about: 'about', photoUrl: 'photo_url', lastSeenAt: 'last_seen_at', privacy: 'privacy' };
+    const cols = { name: 'name', about: 'about', photoUrl: 'photo_url', lastSeenAt: 'last_seen_at', privacy: 'privacy', links: 'links', statusText: 'status_text' };
     const sets = [];
     const vals = [];
     for (const [k, col] of Object.entries(cols)) {
       if (fields[k] !== undefined) {
-        vals.push(k === 'privacy' ? JSON.stringify(normalizePrivacy(fields[k])) : fields[k]);
+        vals.push(k === 'privacy' ? JSON.stringify(normalizePrivacy(fields[k]))
+          : k === 'links' ? JSON.stringify(Array.isArray(fields[k]) ? fields[k] : [])
+          : fields[k]);
         sets.push(`${col}=$${vals.length}`);
       }
     }
@@ -523,9 +825,10 @@ class PgStore {
   /* chats + members */
   async createChat(c) {
     const { rows } = await this.q(
-      `INSERT INTO berachat.chats (id, type, name, description, owner_id)
-       VALUES ($1,$2,$3,$4,$5) RETURNING *`,
-      [c.id || uuid(), c.type, c.name || null, c.description || null, c.ownerId || null]
+      `INSERT INTO berachat.chats (id, type, name, description, owner_id, community_id, announcement)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [c.id || uuid(), c.type, c.name || null, c.description || null, c.ownerId || null,
+       c.communityId || null, !!c.announcement]
     );
     return mapChat(rows[0]);
   }
@@ -577,7 +880,7 @@ class PgStore {
     return mapChat(rows[0]) || null;
   }
   async setMemberState(chatId, userId, fields) {
-    const cols = { archived: 'archived', muted: 'muted', pinned: 'pinned', lastReadAt: 'last_read_at' };
+    const cols = { archived: 'archived', muted: 'muted', pinned: 'pinned', favourite: 'favourite', lastReadAt: 'last_read_at' };
     const sets = [];
     const vals = [];
     for (const [k, col] of Object.entries(cols)) {
@@ -590,6 +893,26 @@ class PgStore {
         WHERE chat_id=$${vals.length - 1} AND user_id=$${vals.length} RETURNING *`, vals
     );
     return mapMember(rows[0]) || null;
+  }
+
+  async markAllRead(userId, readAt = nowIso()) {
+    const { rowCount } = await this.q(
+      'UPDATE berachat.chat_members SET last_read_at=$1 WHERE user_id=$2', [readAt, userId]
+    );
+    return rowCount;
+  }
+  async setChatCommunity(chatId, communityId, announcement = false) {
+    const { rows } = await this.q(
+      'UPDATE berachat.chats SET community_id=$1, announcement=$2 WHERE id=$3 RETURNING *',
+      [communityId, !!announcement, chatId]
+    );
+    return mapChat(rows[0]) || null;
+  }
+  async listCommunityChats(communityId) {
+    const { rows } = await this.q(
+      'SELECT * FROM berachat.chats WHERE community_id=$1 ORDER BY created_at ASC', [communityId]
+    );
+    return rows.map(mapChat);
   }
 
   /* messages */
@@ -838,6 +1161,200 @@ class PgStore {
     if (messageIds) { params.push(messageIds); where += ` AND message_id = ANY($${params.length})`; }
     const { rows } = await this.q(`SELECT message_id FROM berachat.starred WHERE ${where}`, params);
     return rows.map((r) => r.message_id);
+  }
+
+  /* sessions / linked devices */
+  async createSession(s) {
+    const { rows } = await this.q(
+      `INSERT INTO berachat.sessions (id, user_id, name) VALUES ($1,$2,$3) RETURNING *`,
+      [s.id || uuid(), s.userId, s.name || 'Phone']
+    );
+    return mapSession(rows[0]);
+  }
+  async getSession(id) {
+    const { rows } = await this.q('SELECT * FROM berachat.sessions WHERE id=$1', [id]);
+    return mapSession(rows[0]) || null;
+  }
+  async listSessions(userId) {
+    const { rows } = await this.q(
+      'SELECT * FROM berachat.sessions WHERE user_id=$1 AND revoked=FALSE ORDER BY created_at ASC',
+      [userId]
+    );
+    return rows.map(mapSession);
+  }
+  async revokeSession(id, userId) {
+    const { rows } = await this.q(
+      `UPDATE berachat.sessions SET revoked=TRUE
+        WHERE id=$1 AND user_id=$2 AND revoked=FALSE RETURNING *`,
+      [id, userId]
+    );
+    return mapSession(rows[0]) || null;
+  }
+  async touchSession(id, at = nowIso()) {
+    const { rows } = await this.q(
+      'UPDATE berachat.sessions SET last_active=$1 WHERE id=$2 AND revoked=FALSE RETURNING *',
+      [at, id]
+    );
+    return mapSession(rows[0]) || null;
+  }
+
+  /* pair codes */
+  async createPairCode(p) {
+    const { rows } = await this.q(
+      `INSERT INTO berachat.pair_codes (code, user_id, expires_at) VALUES ($1,$2,$3)
+       ON CONFLICT (code) DO UPDATE SET user_id=EXCLUDED.user_id,
+         expires_at=EXCLUDED.expires_at, used_at=NULL, created_at=now()
+       RETURNING *`,
+      [p.code, p.userId, p.expiresAt]
+    );
+    return mapPairCode(rows[0]);
+  }
+  async getPairCode(code) {
+    const { rows } = await this.q('SELECT * FROM berachat.pair_codes WHERE code=$1', [code]);
+    return mapPairCode(rows[0]) || null;
+  }
+  async claimPairCode(code, at = nowIso()) {
+    const { rows } = await this.q(
+      `UPDATE berachat.pair_codes SET used_at=$1
+        WHERE code=$2 AND used_at IS NULL AND expires_at > $1 RETURNING *`,
+      [at, code]
+    );
+    return mapPairCode(rows[0]) || null;
+  }
+
+  /* communities */
+  async createCommunity(c) {
+    const { rows } = await this.q(
+      `INSERT INTO berachat.communities (id, name, description, owner_id)
+       VALUES ($1,$2,$3,$4) RETURNING *`,
+      [c.id || uuid(), c.name, c.description || null, c.ownerId]
+    );
+    return mapCommunity(rows[0]);
+  }
+  async getCommunity(id) {
+    const { rows } = await this.q('SELECT * FROM berachat.communities WHERE id=$1', [id]);
+    return mapCommunity(rows[0]) || null;
+  }
+  async listCommunities() {
+    const { rows } = await this.q('SELECT * FROM berachat.communities ORDER BY created_at ASC');
+    return rows.map(mapCommunity);
+  }
+  async addCommunityMember(communityId, userId, role = 'member') {
+    const { rows } = await this.q(
+      `INSERT INTO berachat.community_members (community_id, user_id, role) VALUES ($1,$2,$3)
+       ON CONFLICT (community_id, user_id) DO UPDATE SET role = berachat.community_members.role
+       RETURNING *`,
+      [communityId, userId, role]
+    );
+    return mapCommunityMember(rows[0]);
+  }
+  async getCommunityMember(communityId, userId) {
+    const { rows } = await this.q(
+      'SELECT * FROM berachat.community_members WHERE community_id=$1 AND user_id=$2',
+      [communityId, userId]
+    );
+    return mapCommunityMember(rows[0]) || null;
+  }
+  async getCommunityMembers(communityId) {
+    const { rows } = await this.q(
+      'SELECT * FROM berachat.community_members WHERE community_id=$1 ORDER BY joined_at ASC',
+      [communityId]
+    );
+    return rows.map(mapCommunityMember);
+  }
+
+  /* events */
+  async createEvent(e) {
+    const { rows } = await this.q(
+      `INSERT INTO berachat.events (id, creator_id, title, description, starts_at, chat_id)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [e.id || uuid(), e.creatorId, e.title, e.description || null, e.startsAt, e.chatId || null]
+    );
+    return mapEvent(rows[0]);
+  }
+  async getEvent(id) {
+    const { rows } = await this.q('SELECT * FROM berachat.events WHERE id=$1', [id]);
+    return mapEvent(rows[0]) || null;
+  }
+  async listVisibleEvents(userId) {
+    const { rows } = await this.q(
+      `SELECT e.* FROM berachat.events e
+        WHERE e.creator_id = $1
+           OR e.chat_id IN (SELECT chat_id FROM berachat.chat_members WHERE user_id = $1)
+        ORDER BY e.starts_at ASC`,
+      [userId]
+    );
+    return rows.map(mapEvent);
+  }
+  async setEventRsvp(eventId, userId, status) {
+    const { rows } = await this.q(
+      `INSERT INTO berachat.event_rsvps (event_id, user_id, status) VALUES ($1,$2,$3)
+       ON CONFLICT (event_id, user_id) DO UPDATE SET status = EXCLUDED.status
+       RETURNING *`,
+      [eventId, userId, status]
+    );
+    return { eventId: rows[0].event_id, userId: rows[0].user_id, status: rows[0].status };
+  }
+  async listEventRsvps(eventId) {
+    const { rows } = await this.q(
+      'SELECT * FROM berachat.event_rsvps WHERE event_id=$1', [eventId]
+    );
+    return rows.map((r) => ({ eventId: r.event_id, userId: r.user_id, status: r.status }));
+  }
+
+  /* calls */
+  async createCallLink(l) {
+    const { rows } = await this.q(
+      `INSERT INTO berachat.call_links (code, creator_id, type) VALUES ($1,$2,$3)
+       ON CONFLICT (code) DO UPDATE SET creator_id=EXCLUDED.creator_id, type=EXCLUDED.type
+       RETURNING *`,
+      [l.code, l.creatorId, l.type || 'audio']
+    );
+    return mapCallLink(rows[0]);
+  }
+  async getCallLink(code) {
+    const { rows } = await this.q('SELECT * FROM berachat.call_links WHERE code=$1', [code]);
+    return mapCallLink(rows[0]) || null;
+  }
+  async createCallLog(l) {
+    const { rows } = await this.q(
+      `INSERT INTO berachat.call_logs (id, user_id, peer_id, type, direction, status, duration_sec)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [l.id || uuid(), l.userId, l.peerId || null, l.type || 'audio',
+       l.direction || 'outgoing', l.status || 'completed', l.durationSec || 0]
+    );
+    return mapCallLog(rows[0]);
+  }
+  async listCallLogs(userId, limit = 100) {
+    const { rows } = await this.q(
+      `SELECT * FROM berachat.call_logs WHERE user_id=$1
+        ORDER BY created_at DESC LIMIT $2`,
+      [userId, limit]
+    );
+    return rows.map(mapCallLog);
+  }
+
+  /* chat lists */
+  async createList(l) {
+    const { rows } = await this.q(
+      `INSERT INTO berachat.lists (id, owner_id, name, chat_ids) VALUES ($1,$2,$3,$4) RETURNING *`,
+      [l.id || uuid(), l.ownerId, l.name, JSON.stringify([...new Set(l.chatIds || [])])]
+    );
+    return mapList(rows[0]);
+  }
+  async getList(id) {
+    const { rows } = await this.q('SELECT * FROM berachat.lists WHERE id=$1', [id]);
+    return mapList(rows[0]) || null;
+  }
+  async listLists(ownerId) {
+    const { rows } = await this.q(
+      'SELECT * FROM berachat.lists WHERE owner_id=$1 ORDER BY created_at ASC', [ownerId]
+    );
+    return rows.map(mapList);
+  }
+  async deleteList(id) {
+    const { rowCount } = await this.q('DELETE FROM berachat.lists WHERE id=$1', [id]);
+    return rowCount > 0;
   }
 }
 

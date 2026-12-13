@@ -12,7 +12,8 @@
         "android.permission.CAMERA",
         "android.permission.READ_CONTACTS"
       ],
-      "versionCode": 3
+      "versionCode": 4,
+      "softwareKeyboardLayoutMode": "pan"
     },
     "icon": "./assets/icon.png",
     "ios": {
@@ -42,7 +43,16 @@
           "contactsPermission": "BeraChat uses your contacts to find friends who are already on BeraChat."
         }
       ],
-      "expo-video"
+      "expo-video",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "BeraChat uses the camera to scan QR codes and take photos to send in chats and status.",
+          "microphonePermission": "BeraChat uses the microphone to record voice notes.",
+          "recordAudioAndroid": true
+        }
+      ],
+      "expo-image"
     ],
     "scheme": "berachat",
     "slug": "berachat",
@@ -52,6 +62,6 @@
       "resizeMode": "contain"
     },
     "userInterfaceStyle": "dark",
-    "version": "1.1.0"
+    "version": "1.2.0"
   }
 }

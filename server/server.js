@@ -38,17 +38,21 @@ function verifyPassword(password, stored) {
   return candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected);
 }
 const b64url = (buf) => Buffer.from(buf).toString('base64url');
-function signToken(userId) {
+/** Token payload: {sub: userId, sid?: sessionId}. Old tokens without sid
+ *  stay valid (back-compat); tokens with sid are checked against the
+ *  sessions table so a revoked linked device stops working. */
+function signToken(userId, sessionId = null) {
   const header = b64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const payload = b64url(JSON.stringify({
     sub: userId,
+    ...(sessionId ? { sid: sessionId } : {}),
     iat: Math.floor(Date.now() / 1000),
     exp: Math.floor(Date.now() / 1000) + 30 * 24 * 3600,
   }));
   const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(`${header}.${payload}`).digest('base64url');
   return `${header}.${payload}.${sig}`;
 }
-function verifyToken(token) {
+function parseToken(token) {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
@@ -60,8 +64,38 @@ function verifyToken(token) {
   try {
     const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
     if (!data.sub || (data.exp && data.exp < Math.floor(Date.now() / 1000))) return null;
-    return data.sub;
+    return { userId: data.sub, sessionId: data.sid || null };
   } catch { return null; }
+}
+function verifyToken(token) {
+  const parsed = parseToken(token);
+  return parsed ? parsed.userId : null;
+}
+/** Resolve a token to a user, enforcing session revocation when sid present.
+ *  Returns the user with .sessionId attached (null for legacy tokens). */
+async function userForToken(token) {
+  const parsed = parseToken(token);
+  if (!parsed) return null;
+  const user = await store.getUserById(parsed.userId);
+  if (!user) return null;
+  user.sessionId = parsed.sessionId;
+  if (parsed.sessionId) {
+    const session = await store.getSession(parsed.sessionId);
+    if (!session || session.revoked || session.userId !== user.id) return null;
+    // Refresh lastActive at most once a minute to avoid a write per request.
+    if (!session.lastActive || Date.now() - new Date(session.lastActive).getTime() > 60000) {
+      store.touchSession(session.id).catch(() => {});
+    }
+  }
+  return user;
+}
+async function issueSessionToken(user, deviceName) {
+  const name = String(deviceName || 'Phone').trim().slice(0, 80) || 'Phone';
+  const session = await store.createSession({ userId: user.id, name });
+  return {
+    token: signToken(user.id, session.id),
+    device: { id: session.id, name: session.name, createdAt: session.createdAt, lastActive: session.lastActive },
+  };
 }
 
 /** Normalize a phone to digits only (drops +, spaces, dashes; strips 00 prefix). */
@@ -117,6 +151,20 @@ function broadcastAll(event, exceptUserId = null) {
  * and lastSeenAt (null) + online (false). The owner always sees everything.
  * avatarUrl is an alias of photoUrl (both always present, same value).
  */
+/** Profile links: [{label,url}], http(s) only, max 10. Invalid entries dropped. */
+function normalizeLinks(links) {
+  if (!Array.isArray(links)) return [];
+  const out = [];
+  for (const item of links) {
+    if (!item || typeof item !== 'object') continue;
+    const url = String(item.url || '').trim().slice(0, 500);
+    if (!/^https?:\/\//i.test(url)) continue;
+    const label = String(item.label || url).trim().slice(0, 50) || url;
+    out.push({ label, url });
+    if (out.length >= 10) break;
+  }
+  return out;
+}
 function publicUser(u, viewerId = null) {
   if (!u) return null;
   const privacy = normalizePrivacy(u.privacy || {});
@@ -136,6 +184,8 @@ function publicUser(u, viewerId = null) {
     isSystem: !!u.isSystem,
     online: hideLastSeen ? false : isOnline(u.id),
     lastSeenAt: hideLastSeen ? null : (u.lastSeenAt || null),
+    links: normalizeLinks(u.links),
+    statusText: typeof u.statusText === 'string' ? u.statusText : '',
     privacy,
     createdAt: u.createdAt,
   };
@@ -169,16 +219,28 @@ async function serializeMessages(messages, viewerId = null) {
     : new Set();
   return messages.map((m) => publicMessage(m, byMessage.get(m.id) || [], starredIds.has(m.id)));
 }
-async function serializeChat(chat, forUserId) {
+async function serializeChat(chat, forUserId, { light = false } = {}) {
   const members = await store.getMembers(chat.id);
-  const memberUsers = [];
-  for (const m of members) {
+  const memberUsers = await Promise.all(members.map(async (m) => {
     const u = await store.getUserById(m.userId);
-    memberUsers.push({ ...publicUser(u, forUserId), role: m.role, joinedAt: m.joinedAt });
-  }
+    const pub = publicUser(u, forUserId);
+    if (light) {
+      // Chat-list payload trim: list rows only need identity + avatar.
+      return {
+        id: pub.id, username: pub.username, name: pub.name,
+        photoUrl: pub.photoUrl, avatarUrl: pub.avatarUrl,
+        online: pub.online, isSystem: pub.isSystem,
+        role: m.role, joinedAt: m.joinedAt,
+      };
+    }
+    return { ...pub, role: m.role, joinedAt: m.joinedAt };
+  }));
   const mine = members.find((m) => m.userId === forUserId) || null;
-  const last = await store.lastMessage(chat.id);
-  const pinnedMessage = await store.getPinnedMessage(chat.id);
+  const [last, pinnedMessage, unreadCount] = await Promise.all([
+    store.lastMessage(chat.id),
+    store.getPinnedMessage(chat.id),
+    mine ? store.unreadCount(chat.id, forUserId, mine.lastReadAt) : Promise.resolve(0),
+  ]);
   const peer = chat.type === 'dm'
     ? memberUsers.find((u) => u.id !== forUserId) || null
     : null;
@@ -194,10 +256,16 @@ async function serializeChat(chat, forUserId) {
     archived: mine ? !!mine.archived : false,
     muted: mine ? !!mine.muted : false,
     pinned: mine ? !!mine.pinned : false,
+    favourite: mine ? !!mine.favourite : false,
+    communityId: chat.communityId || null,
+    announcement: !!chat.announcement,
     pinnedMessageId: pinnedMessage ? pinnedMessage.id : null,
     lastReadAt: mine ? mine.lastReadAt : null,
-    unreadCount: mine ? await store.unreadCount(chat.id, forUserId, mine.lastReadAt) : 0,
-    lastMessage: last ? (await serializeMessages([last], forUserId))[0] : null,
+    unreadCount,
+    // Light (list) rows: last message only, no reactions/starred lookups.
+    lastMessage: last
+      ? (light ? publicMessage(last) : (await serializeMessages([last], forUserId))[0])
+      : null,
     createdAt: chat.createdAt,
   };
 }
@@ -339,14 +407,26 @@ async function maybeBeraAiReply(chat, incoming, sender) {
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
+const zlib = require('zlib');
 function sendJson(res, status, obj) {
   const raw = JSON.stringify(obj);
-  res.writeHead(status, {
+  const headers = {
     'Content-Type': 'application/json',
-    'Content-Length': Buffer.byteLength(raw),
     'Access-Control-Allow-Origin': '*',
-  });
-  res.end(raw);
+    Vary: 'Accept-Encoding',
+  };
+  // Gzip larger JSON (chat list / history) when the client accepts it.
+  const acceptEncoding = String((res.req && res.req.headers['accept-encoding']) || '');
+  if (raw.length > 1024 && /\bgzip\b/.test(acceptEncoding)) {
+    const gz = zlib.gzipSync(raw, { level: 6 });
+    headers['Content-Encoding'] = 'gzip';
+    headers['Content-Length'] = gz.length;
+    res.writeHead(status, headers);
+    return res.end(gz);
+  }
+  headers['Content-Length'] = Buffer.byteLength(raw);
+  res.writeHead(status, headers);
+  return res.end(raw);
 }
 function readBody(req, limit) {
   return new Promise((resolve, reject) => {
@@ -374,9 +454,7 @@ async function readJson(req) {
 async function requireUser(req) {
   const auth = req.headers.authorization || '';
   const token = auth.startsWith('Bearer ') ? auth.slice(7) : null;
-  const userId = verifyToken(token);
-  if (!userId) throw new HttpError(401, 'Unauthorized');
-  const user = await store.getUserById(userId);
+  const user = await userForToken(token);
   if (!user) throw new HttpError(401, 'Unauthorized');
   return user;
 }
@@ -440,6 +518,111 @@ async function serializeBroadcast(b, viewerId) {
   };
 }
 
+/* ---- v1.2.0 serializers ---- */
+async function chatTitle(chat, forUserId) {
+  if (chat.type === 'dm') {
+    const members = await store.getMembers(chat.id);
+    const peerMember = members.find((m) => m.userId !== forUserId);
+    const peer = peerMember ? await store.getUserById(peerMember.userId) : null;
+    return peer ? (peer.name || peer.username) : (chat.name || 'Chat');
+  }
+  return chat.name || 'Chat';
+}
+async function serializeCommunity(community, forUserId, { detail = false } = {}) {
+  const members = await store.getCommunityMembers(community.id);
+  const groups = await store.listCommunityChats(community.id);
+  const mine = members.find((m) => m.userId === forUserId) || null;
+  const announcement = groups.find((g) => g.announcement) || null;
+  const out = {
+    id: community.id,
+    name: community.name,
+    description: community.description || null,
+    ownerId: community.ownerId,
+    memberCount: members.length,
+    groupCount: groups.length,
+    joined: !!mine,
+    role: mine ? mine.role : null,
+    announcementChatId: announcement ? announcement.id : null,
+    createdAt: community.createdAt,
+  };
+  if (detail) {
+    out.groups = [];
+    for (const g of groups) {
+      const gMembers = await store.getMembers(g.id);
+      out.groups.push({
+        id: g.id, chatId: g.id, type: g.type,
+        name: g.name || null, title: g.name || null,
+        description: g.description || null,
+        announcement: !!g.announcement,
+        communityId: g.communityId || null,
+        memberCount: gMembers.length,
+        joined: gMembers.some((m) => m.userId === forUserId),
+        createdAt: g.createdAt,
+      });
+    }
+    out.members = [];
+    for (const m of members) {
+      const u = await store.getUserById(m.userId);
+      if (u) out.members.push({ ...publicUser(u, forUserId), role: m.role, joinedAt: m.joinedAt });
+    }
+  }
+  return out;
+}
+async function serializeEvent(event, forUserId) {
+  const rsvps = await store.listEventRsvps(event.id);
+  const counts = { going: 0, maybe: 0, declined: 0 };
+  for (const r of rsvps) if (counts[r.status] !== undefined) counts[r.status]++;
+  const mine = rsvps.find((r) => r.userId === forUserId) || null;
+  const creator = await store.getUserById(event.creatorId);
+  return {
+    id: event.id,
+    title: event.title,
+    description: event.description || null,
+    startsAt: event.startsAt,
+    chatId: event.chatId || null,
+    creatorId: event.creatorId,
+    creator: creator ? publicUser(creator, forUserId) : null,
+    rsvps: rsvps.map((r) => ({ userId: r.userId, status: r.status })),
+    rsvpCounts: counts,
+    myRsvp: mine ? mine.status : null,
+    createdAt: event.createdAt,
+  };
+}
+async function serializeList(list, forUserId) {
+  const chats = [];
+  for (const chatId of list.chatIds) {
+    const chat = await store.getChat(chatId);
+    if (!chat) continue;
+    const title = await chatTitle(chat, forUserId);
+    chats.push({ id: chat.id, type: chat.type, name: title, title });
+  }
+  return {
+    id: list.id, name: list.name, ownerId: list.ownerId,
+    chatIds: list.chatIds, chats, createdAt: list.createdAt,
+    ...(list.system ? { system: true } : {}),
+  };
+}
+function publicDevice(session, currentSessionId) {
+  return {
+    id: session.id,
+    name: session.name,
+    createdAt: session.createdAt,
+    lastActive: session.lastActive,
+    current: !!currentSessionId && session.id === currentSessionId,
+  };
+}
+/** Unambiguous code alphabet (no 0/O/1/I/L). */
+const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+function randomCode(len) {
+  let out = '';
+  for (let i = 0; i < len; i++) out += CODE_ALPHABET[crypto.randomInt(CODE_ALPHABET.length)];
+  return out;
+}
+function normalizePairCode(code) {
+  const raw = String(code || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return raw.length === 8 ? `${raw.slice(0, 4)}-${raw.slice(4)}` : raw;
+}
+
 /* ------------------------------------------------------------------ */
 /* Routes                                                              */
 /* ------------------------------------------------------------------ */
@@ -473,7 +656,8 @@ async function handleRegister(req, res) {
     body: `Karibu BeraChat, ${name}! I'm Bera AI. Message me here any time — and use Saved Messages to keep notes for yourself.`,
   });
 
-  sendJson(res, 201, { token: signToken(user.id), user: publicUser(user, user.id) });
+  const { token, device } = await issueSessionToken(user, body.deviceName);
+  sendJson(res, 201, { token, user: publicUser(user, user.id), device });
 }
 
 async function handleLogin(req, res) {
@@ -487,7 +671,8 @@ async function handleLogin(req, res) {
   if (!user || !verifyPassword(password, user.passwordHash)) {
     throw new HttpError(401, 'Invalid username/phone or password');
   }
-  sendJson(res, 200, { token: signToken(user.id), user: publicUser(user, user.id) });
+  const { token, device } = await issueSessionToken(user, body.deviceName);
+  sendJson(res, 200, { token, user: publicUser(user, user.id), device });
 }
 
 const EXT_BY_MIME = {
@@ -497,22 +682,84 @@ const EXT_BY_MIME = {
   'audio/amr': 'amr', 'audio/3gpp': '3gp',
   'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov', 'video/3gpp': '3gp',
 };
-const MIME_BY_EXT = Object.fromEntries(
-  Object.entries(EXT_BY_MIME).map(([mime, ext]) => [ext, mime])
-);
+const MIME_BY_EXT = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif',
+  webp: 'image/webp', mp3: 'audio/mpeg', ogg: 'audio/ogg', wav: 'audio/wav',
+  m4a: 'audio/mp4', aac: 'audio/aac', amr: 'audio/amr', mp4: 'video/mp4',
+  webm: 'video/webm', mov: 'video/quicktime', '3gp': 'video/3gpp',
+};
 
-async function handleUpload(req, res, user) {
-  const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-  if (!contentType.startsWith('image/') && !contentType.startsWith('audio/') && !contentType.startsWith('video/')) {
-    throw new HttpError(415, 'Only image/*, audio/* or video/* uploads are allowed');
+/** Sniff media type from magic bytes. Android fetch blobs often arrive as
+ *  application/octet-stream (or no type at all), so the declared
+ *  Content-Type cannot be trusted to exist. Returns {ext, mime} or null. */
+function sniffMedia(buf) {
+  if (!buf || buf.length < 3) return null;
+  const starts = (...bytes) => bytes.every((b, i) => buf[i] === b);
+  const ascii = (from, len) => buf.toString('ascii', from, from + len);
+  if (starts(0xff, 0xd8, 0xff)) return { ext: 'jpg', mime: 'image/jpeg' };
+  if (starts(0x89, 0x50, 0x4e, 0x47)) return { ext: 'png', mime: 'image/png' };
+  if (ascii(0, 4) === 'GIF8') return { ext: 'gif', mime: 'image/gif' };
+  if (buf.length >= 12 && ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WEBP') {
+    return { ext: 'webp', mime: 'image/webp' };
   }
+  if (buf.length >= 12 && ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WAVE') {
+    return { ext: 'wav', mime: 'audio/wav' };
+  }
+  if (buf.length >= 12 && ascii(4, 4) === 'ftyp') {
+    const brand = ascii(8, 4);
+    if (/^M4[ABP]/.test(brand)) return { ext: 'm4a', mime: 'audio/mp4' };
+    if (brand.startsWith('3gp') || brand.startsWith('3g2')) return { ext: '3gp', mime: 'video/3gpp' };
+    if (brand.startsWith('qt')) return { ext: 'mov', mime: 'video/quicktime' };
+    return { ext: 'mp4', mime: 'video/mp4' };
+  }
+  if (starts(0x1a, 0x45, 0xdf, 0xa3)) return { ext: 'webm', mime: 'video/webm' };
+  if (ascii(0, 3) === 'ID3' || starts(0xff, 0xfb) || starts(0xff, 0xf3) || starts(0xff, 0xf2)) {
+    return { ext: 'mp3', mime: 'audio/mpeg' };
+  }
+  if (ascii(0, 4) === 'OggS') return { ext: 'ogg', mime: 'audio/ogg' };
+  if (ascii(0, 5) === '#!AMR') return { ext: 'amr', mime: 'audio/amr' };
+  if (starts(0xff, 0xf1) || starts(0xff, 0xf9)) return { ext: 'aac', mime: 'audio/aac' };
+  return null;
+}
+
+async function handleUpload(req, res, user, url) {
+  const declared = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  const declaredIsMedia = declared.startsWith('image/') || declared.startsWith('audio/') || declared.startsWith('video/');
   const buf = await readBody(req, MAX_UPLOAD);
   if (!buf.length) throw new HttpError(400, 'Empty upload');
-  const ext = EXT_BY_MIME[contentType] || contentType.split('/')[1].replace(/[^a-z0-9]/g, '') || 'bin';
+
+  // 1) Magic bytes win — they fix octet-stream/empty/mislabelled uploads.
+  const sniffed = sniffMedia(buf);
+  let ext = null;
+  let mime = null;
+  if (sniffed) {
+    ({ ext, mime } = sniffed);
+    // WebM/Ogg containers can be audio-only; keep a declared audio type.
+    if ((ext === 'webm' || ext === 'ogg') && declared.startsWith('audio/')) mime = declared;
+  } else if (declaredIsMedia && EXT_BY_MIME[declared]) {
+    // 2) Declared known media type (some formats have no reliable magic).
+    ext = EXT_BY_MIME[declared];
+    mime = declared;
+  } else {
+    // 3) Explicit extension hint: ?ext=jpg or X-File-Ext: jpg (known media only).
+    const hint = String(
+      (url && url.searchParams.get('ext')) || req.headers['x-file-ext'] || ''
+    ).trim().toLowerCase().replace(/^\./, '');
+    if (MIME_BY_EXT[hint]) {
+      ext = hint === 'jpeg' ? 'jpg' : hint;
+      mime = MIME_BY_EXT[hint];
+    }
+  }
+  if (!ext) {
+    throw new HttpError(415, 'Only image, audio or video uploads are allowed');
+  }
   const filename = `${uuid()}.${ext}`;
   await fs.promises.mkdir(UPLOAD_DIR, { recursive: true });
   await fs.promises.writeFile(path.join(UPLOAD_DIR, filename), buf);
-  sendJson(res, 201, { url: `/media/${filename}`, mediaUrl: `/media/${filename}`, size: buf.length, contentType });
+  sendJson(res, 201, {
+    url: `/media/${filename}`, mediaUrl: `/media/${filename}`,
+    size: buf.length, contentType: mime, mime, ext,
+  });
 }
 
 async function serveMedia(req, res, filename) {
@@ -523,13 +770,40 @@ async function serveMedia(req, res, filename) {
   try { stat = await fs.promises.stat(filePath); }
   catch { throw new HttpError(404, 'Media not found'); }
   const ext = path.extname(safe).slice(1).toLowerCase();
-  res.writeHead(200, {
+  // Upload filenames are UUIDs and never change: cache forever + ETag.
+  const etag = `"${safe}-${stat.size}"`;
+  const baseHeaders = {
     'Content-Type': MIME_BY_EXT[ext] || 'application/octet-stream',
-    'Content-Length': stat.size,
     'Access-Control-Allow-Origin': '*',
     'Cache-Control': 'public, max-age=31536000, immutable',
-  });
-  fs.createReadStream(filePath).pipe(res);
+    ETag: etag,
+    'Accept-Ranges': 'bytes',
+  };
+  if (req.headers['if-none-match'] === etag) {
+    res.writeHead(304, baseHeaders);
+    return res.end();
+  }
+  // Range support so video/audio can seek and resume instead of
+  // re-downloading the whole file.
+  const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
+  if (range && (range[1] || range[2])) {
+    let start = range[1] ? parseInt(range[1], 10) : 0;
+    let end = range[2] ? parseInt(range[2], 10) : stat.size - 1;
+    if (!range[1]) { start = Math.max(0, stat.size - parseInt(range[2], 10)); end = stat.size - 1; }
+    if (start > end || start >= stat.size) {
+      res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${stat.size}` });
+      return res.end();
+    }
+    end = Math.min(end, stat.size - 1);
+    res.writeHead(206, {
+      ...baseHeaders,
+      'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+      'Content-Length': end - start + 1,
+    });
+    return fs.createReadStream(filePath, { start, end }).pipe(res);
+  }
+  res.writeHead(200, { ...baseHeaders, 'Content-Length': stat.size });
+  return fs.createReadStream(filePath).pipe(res);
 }
 
 async function createAndBroadcastMessage(chat, sender, { type, body, mediaUrl, replyToId }) {
@@ -562,7 +836,7 @@ async function route(req, res) {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET,POST,PATCH,DELETE,OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-File-Ext',
       'Access-Control-Max-Age': '86400',
     });
     return res.end();
@@ -577,6 +851,20 @@ async function route(req, res) {
 
   if (method === 'POST' && pathname === '/api/register') return handleRegister(req, res);
   if (method === 'POST' && pathname === '/api/login') return handleLogin(req, res);
+
+  /* Linked-device pairing: exchange a pair code for a session (no auth).
+     The code is single-use and expires after 5 minutes. */
+  if (method === 'POST' && (pathname === '/api/auth/link' || pathname === '/api/devices/link')) {
+    const body = await readJson(req);
+    const code = normalizePairCode(body.code);
+    if (!code) throw new HttpError(400, 'code is required');
+    const pair = await store.claimPairCode(code);
+    if (!pair) throw new HttpError(401, 'Invalid or expired pairing code');
+    const owner = await store.getUserById(pair.userId);
+    if (!owner) throw new HttpError(401, 'Invalid or expired pairing code');
+    const { token, device } = await issueSessionToken(owner, body.deviceName);
+    return sendJson(res, 200, { token, user: publicUser(owner, owner.id), device });
+  }
 
   // Everything below needs auth.
   const user = await requireUser(req);
@@ -595,6 +883,8 @@ async function route(req, res) {
     if (body.privacy !== undefined) {
       fields.privacy = normalizePrivacy(body.privacy, normalizePrivacy(user.privacy || {}));
     }
+    if (body.links !== undefined) fields.links = normalizeLinks(body.links);
+    if (body.statusText !== undefined) fields.statusText = String(body.statusText).trim().slice(0, 140);
     const updated = await store.updateUser(user.id, fields);
     return sendJson(res, 200, { user: publicUser(updated, user.id) });
   }
@@ -613,7 +903,7 @@ async function route(req, res) {
     return sendJson(res, 200, { users: found.map((u) => publicUser(u, user.id)) });
   }
 
-  if (method === 'POST' && pathname === '/api/upload') return handleUpload(req, res, user);
+  if (method === 'POST' && pathname === '/api/upload') return handleUpload(req, res, user, url);
 
   /* ---- chat creation ---- */
   if (method === 'POST' && pathname === '/api/chats') {
@@ -667,11 +957,11 @@ async function route(req, res) {
 
   if (method === 'GET' && pathname === '/api/chats') {
     const memberships = await store.getMemberships(user.id);
-    const chats = [];
-    for (const m of memberships) {
+    const serialized = await Promise.all(memberships.map(async (m) => {
       const chat = await store.getChat(m.chatId);
-      if (chat) chats.push(await serializeChat(chat, user.id));
-    }
+      return chat ? serializeChat(chat, user.id, { light: true }) : null;
+    }));
+    const chats = serialized.filter(Boolean);
     chats.sort((a, b) => {
       if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1; // pinned first
       const at = a.lastMessage ? a.lastMessage.createdAt : a.createdAt;
@@ -679,6 +969,266 @@ async function route(req, res) {
       return at < bt ? 1 : at > bt ? -1 : 0;
     });
     return sendJson(res, 200, { chats });
+  }
+
+  /* ---- read all chats ---- */
+  if (method === 'POST' && pathname === '/api/chats/read-all') {
+    const readAt = nowIso();
+    const memberships = await store.getMemberships(user.id);
+    const count = await store.markAllRead(user.id, readAt);
+    for (const m of memberships) {
+      await broadcastToChat(m.chatId, { type: 'message:read', chatId: m.chatId, userId: user.id, readAt }, user.id);
+    }
+    return sendJson(res, 200, { ok: true, readAt, count });
+  }
+
+  /* ---- communities (group of groups) ---- */
+  if (method === 'POST' && pathname === '/api/communities') {
+    const body = await readJson(req);
+    const name = String(body.name || '').trim();
+    if (!name) throw new HttpError(400, 'Community name is required');
+    const community = await store.createCommunity({
+      name: name.slice(0, 100),
+      description: body.description ? String(body.description).slice(0, 500) : null,
+      ownerId: user.id,
+    });
+    await store.addCommunityMember(community.id, user.id, 'admin');
+    // Announcement group, auto-created inside the community.
+    const announcement = await store.createChat({
+      type: 'group', name: `${community.name} Announcements`,
+      description: 'Community announcements', ownerId: user.id,
+      communityId: community.id, announcement: true,
+    });
+    await store.addMember(announcement.id, user.id, 'owner');
+    return sendJson(res, 201, { community: await serializeCommunity(community, user.id, { detail: true }) });
+  }
+
+  if (method === 'GET' && pathname === '/api/communities') {
+    const all = await store.listCommunities();
+    const communities = [];
+    for (const c of all) communities.push(await serializeCommunity(c, user.id));
+    // Mine first, then the rest (discoverable).
+    communities.sort((a, b) => (a.joined === b.joined ? 0 : a.joined ? -1 : 1));
+    return sendJson(res, 200, { communities });
+  }
+
+  if (seg[0] === 'api' && seg[1] === 'communities' && seg[2]) {
+    const community = await store.getCommunity(seg[2]);
+    if (!community) throw new HttpError(404, 'Community not found');
+
+    if (method === 'GET' && !seg[3]) {
+      return sendJson(res, 200, { community: await serializeCommunity(community, user.id, { detail: true }) });
+    }
+
+    if (method === 'POST' && seg[3] === 'join') {
+      const existing = await store.getCommunityMember(community.id, user.id);
+      if (!existing) await store.addCommunityMember(community.id, user.id, 'member');
+      // Joining a community also joins its announcement group.
+      const groups = await store.listCommunityChats(community.id);
+      const announcement = groups.find((g) => g.announcement);
+      if (announcement) await store.addMember(announcement.id, user.id, 'member');
+      return sendJson(res, 200, { community: await serializeCommunity(community, user.id, { detail: true }) });
+    }
+
+    if (method === 'POST' && seg[3] === 'groups') {
+      const body = await readJson(req);
+      const membership = await store.getCommunityMember(community.id, user.id);
+      if (!membership) throw new HttpError(403, 'Join the community first');
+
+      if (body.groupId || body.chatId) {
+        // Attach an existing group I admin/own.
+        const chat = await store.getChat(body.groupId || body.chatId);
+        if (!chat) throw new HttpError(404, 'Group not found');
+        if (chat.type !== 'group') throw new HttpError(400, 'Only groups can be added to a community');
+        const member = await store.getMember(chat.id, user.id);
+        if (!member || !['owner', 'admin'].includes(member.role)) {
+          throw new HttpError(403, 'Only a group admin can add it to a community');
+        }
+        const updated = await store.setChatCommunity(chat.id, community.id, false);
+        return sendJson(res, 200, {
+          chat: await serializeChat(updated, user.id),
+          community: await serializeCommunity(community, user.id, { detail: true }),
+        });
+      }
+
+      const name = String(body.name || '').trim();
+      if (!name) throw new HttpError(400, 'Group name is required');
+      const chat = await store.createChat({
+        type: 'group', name: name.slice(0, 100),
+        description: body.description ? String(body.description).slice(0, 500) : null,
+        ownerId: user.id, communityId: community.id, announcement: false,
+      });
+      await store.addMember(chat.id, user.id, 'owner');
+      // All current community members join the new group; extra memberIds too.
+      const communityMembers = await store.getCommunityMembers(community.id);
+      for (const m of communityMembers) {
+        if (m.userId !== user.id) await store.addMember(chat.id, m.userId, 'member');
+      }
+      if (Array.isArray(body.memberIds)) {
+        for (const id of [...new Set(body.memberIds)]) {
+          if (id !== user.id && await store.getUserById(id)) await store.addMember(chat.id, id, 'member');
+        }
+      }
+      return sendJson(res, 201, {
+        chat: await serializeChat(chat, user.id),
+        community: await serializeCommunity(community, user.id, { detail: true }),
+      });
+    }
+  }
+
+  /* ---- linked devices ---- */
+  if (method === 'GET' && pathname === '/api/devices') {
+    const sessions = await store.listSessions(user.id);
+    return sendJson(res, 200, { devices: sessions.map((s) => publicDevice(s, user.sessionId)) });
+  }
+
+  if (method === 'POST' && pathname === '/api/devices/pair-code') {
+    let pair = null;
+    for (let attempt = 0; attempt < 10 && !pair; attempt++) {
+      const code = `${randomCode(4)}-${randomCode(4)}`;
+      const existing = await store.getPairCode(code);
+      if (existing && !existing.usedAt && existing.expiresAt > nowIso()) continue;
+      pair = await store.createPairCode({
+        code, userId: user.id,
+        expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+      });
+    }
+    if (!pair) throw new HttpError(500, 'Could not generate a pairing code');
+    return sendJson(res, 201, { code: pair.code, expiresAt: pair.expiresAt });
+  }
+
+  if (method === 'DELETE' && seg[0] === 'api' && seg[1] === 'devices' && seg[2]) {
+    const revoked = await store.revokeSession(seg[2], user.id);
+    if (!revoked) throw new HttpError(404, 'Device not found');
+    return sendJson(res, 200, {
+      ok: true, deviceId: revoked.id,
+      current: !!user.sessionId && revoked.id === user.sessionId,
+    });
+  }
+
+  /* ---- events ---- */
+  if (method === 'POST' && pathname === '/api/events') {
+    const body = await readJson(req);
+    const title = String(body.title || '').trim();
+    if (!title) throw new HttpError(400, 'Event title is required');
+    const startsAtDate = body.startsAt ? new Date(body.startsAt) : null;
+    if (!startsAtDate || Number.isNaN(startsAtDate.getTime())) {
+      throw new HttpError(400, 'A valid startsAt date is required');
+    }
+    let chatId = null;
+    if (body.chatId) {
+      await requireMember(body.chatId, user.id);
+      chatId = body.chatId;
+    }
+    const event = await store.createEvent({
+      creatorId: user.id, title: title.slice(0, 150),
+      description: body.description ? String(body.description).slice(0, 1000) : null,
+      startsAt: startsAtDate.toISOString(), chatId,
+    });
+    return sendJson(res, 201, { event: await serializeEvent(event, user.id) });
+  }
+
+  if (method === 'GET' && pathname === '/api/events') {
+    const visible = await store.listVisibleEvents(user.id);
+    const events = [];
+    for (const e of visible) events.push(await serializeEvent(e, user.id));
+    return sendJson(res, 200, { events });
+  }
+
+  if (method === 'POST' && seg[0] === 'api' && seg[1] === 'events' && seg[2] && seg[3] === 'rsvp') {
+    const event = await store.getEvent(seg[2]);
+    if (!event) throw new HttpError(404, 'Event not found');
+    const visible = event.creatorId === user.id
+      || (event.chatId && await store.getMember(event.chatId, user.id));
+    if (!visible) throw new HttpError(403, 'You are not invited to this event');
+    const body = await readJson(req);
+    const status = String(body.status || '').trim().toLowerCase();
+    if (!['going', 'maybe', 'declined'].includes(status)) {
+      throw new HttpError(400, "status must be 'going', 'maybe' or 'declined'");
+    }
+    await store.setEventRsvp(event.id, user.id, status);
+    return sendJson(res, 200, { event: await serializeEvent(event, user.id) });
+  }
+
+  /* ---- calls: links + log ---- */
+  if (method === 'POST' && pathname === '/api/calls/link') {
+    const body = await readJson(req).catch(() => ({}));
+    const type = body.type === 'video' ? 'video' : 'audio';
+    let link = null;
+    for (let attempt = 0; attempt < 10 && !link; attempt++) {
+      const code = randomCode(10).toLowerCase();
+      if (await store.getCallLink(code)) continue;
+      link = await store.createCallLink({ code, creatorId: user.id, type });
+    }
+    if (!link) throw new HttpError(500, 'Could not create a call link');
+    return sendJson(res, 201, {
+      code: link.code, type: link.type,
+      url: `berachat://call/${link.code}`,
+      createdAt: link.createdAt,
+    });
+  }
+
+  if (method === 'POST' && pathname === '/api/calls/log') {
+    const body = await readJson(req);
+    const type = body.type === 'video' ? 'video' : 'audio';
+    const direction = ['incoming', 'outgoing'].includes(body.direction) ? body.direction : 'outgoing';
+    const status = ['completed', 'missed', 'declined', 'busy', 'failed'].includes(body.status)
+      ? body.status : 'completed';
+    const durationSec = Math.max(0, Math.floor(Number(body.durationSec) || 0));
+    const log = await store.createCallLog({
+      userId: user.id,
+      peerId: body.peerId ? String(body.peerId) : null,
+      type, direction, status, durationSec,
+    });
+    const peer = log.peerId ? await store.getUserById(log.peerId) : null;
+    return sendJson(res, 201, {
+      call: { ...log, peer: peer ? publicUser(peer, user.id) : null },
+    });
+  }
+
+  if (method === 'GET' && pathname === '/api/calls') {
+    const logs = await store.listCallLogs(user.id);
+    const calls = [];
+    for (const log of logs) {
+      const peer = log.peerId ? await store.getUserById(log.peerId) : null;
+      calls.push({ ...log, peer: peer ? publicUser(peer, user.id) : null });
+    }
+    return sendJson(res, 200, { calls });
+  }
+
+  /* ---- chat lists (Favourites is the built-in favourite flag) ---- */
+  if (method === 'POST' && pathname === '/api/lists') {
+    const body = await readJson(req);
+    const name = String(body.name || '').trim();
+    if (!name) throw new HttpError(400, 'List name is required');
+    const rawIds = Array.isArray(body.chatIds) ? [...new Set(body.chatIds)] : [];
+    const chatIds = [];
+    for (const chatId of rawIds) {
+      if (await store.getMember(chatId, user.id)) chatIds.push(chatId);
+    }
+    const list = await store.createList({ ownerId: user.id, name: name.slice(0, 60), chatIds });
+    return sendJson(res, 201, { list: await serializeList(list, user.id) });
+  }
+
+  if (method === 'GET' && pathname === '/api/lists') {
+    const memberships = await store.getMemberships(user.id);
+    const favouriteIds = memberships.filter((m) => m.favourite).map((m) => m.chatId);
+    const lists = [await serializeList({
+      id: 'favourites', name: 'Favourites', ownerId: user.id,
+      chatIds: favouriteIds, createdAt: null, system: true,
+    }, user.id)];
+    for (const list of await store.listLists(user.id)) {
+      lists.push(await serializeList(list, user.id));
+    }
+    return sendJson(res, 200, { lists });
+  }
+
+  if (method === 'DELETE' && seg[0] === 'api' && seg[1] === 'lists' && seg[2]) {
+    if (seg[2] === 'favourites') throw new HttpError(400, 'The Favourites list cannot be deleted');
+    const list = await store.getList(seg[2]);
+    if (!list || list.ownerId !== user.id) throw new HttpError(404, 'List not found');
+    await store.deleteList(list.id);
+    return sendJson(res, 200, { ok: true, listId: list.id });
   }
 
   /* ---- block ---- */
@@ -913,15 +1463,30 @@ async function route(req, res) {
       return sendJson(res, 200, { pinned, chatId });
     }
 
+    if (method === 'POST' && (seg[3] === 'favourite' || seg[3] === 'favorite')) {
+      const { member } = await requireMember(chatId, user.id);
+      const body = await readJson(req).catch(() => ({}));
+      const favourite = body && body.favourite !== undefined ? !!body.favourite
+        : body && body.favorite !== undefined ? !!body.favorite
+        : !member.favourite;
+      await store.setMemberState(chatId, user.id, { favourite });
+      return sendJson(res, 200, { ok: true, chatId, favourite });
+    }
+
     if (method === 'GET' && seg[3] === 'messages') {
       await requireMember(chatId, user.id);
-      const limit = Math.min(parseInt(url.searchParams.get('limit') || '100', 10) || 100, 500);
+      const limit = Math.max(1, Math.min(parseInt(url.searchParams.get('limit') || '100', 10) || 100, 500));
       const before = url.searchParams.get('before') || null;
-      const messages = await store.listMessages(chatId, { limit, before });
+      // Fetch one extra to know whether an older page exists.
+      const fetched = await store.listMessages(chatId, { limit: limit + 1, before });
+      const hasMore = fetched.length > limit;
+      const messages = hasMore ? fetched.slice(fetched.length - limit) : fetched;
       const pinnedMessage = await store.getPinnedMessage(chatId);
       return sendJson(res, 200, {
         messages: await serializeMessages(messages, user.id),
         pinnedMessageId: pinnedMessage ? pinnedMessage.id : null,
+        hasMore,
+        nextBefore: hasMore && messages.length ? messages[0].createdAt : null,
       });
     }
 
@@ -976,10 +1541,13 @@ async function route(req, res) {
       if (body.archived !== undefined) fields.archived = !!body.archived;
       if (body.muted !== undefined) fields.muted = !!body.muted;
       if (body.pinned !== undefined) fields.pinned = !!body.pinned;
+      if (body.favourite !== undefined) fields.favourite = !!body.favourite;
+      if (body.favorite !== undefined) fields.favourite = !!body.favorite;
       const member = await store.setMemberState(chatId, user.id, fields);
       return sendJson(res, 200, {
         ok: true, chatId,
         archived: !!member.archived, muted: !!member.muted, pinned: !!member.pinned,
+        favourite: !!member.favourite,
       });
     }
   }
@@ -1075,10 +1643,9 @@ const wss = new WebSocketServer({ server, path: '/ws' });
 
 wss.on('connection', async (ws, req) => {
   const url = new URL(req.url, 'http://localhost');
-  const userId = verifyToken(url.searchParams.get('token'));
-  if (!userId) { ws.close(4401, 'Unauthorized'); return; }
-  const user = await store.getUserById(userId).catch(() => null);
+  const user = await userForToken(url.searchParams.get('token')).catch(() => null);
   if (!user) { ws.close(4401, 'Unauthorized'); return; }
+  const userId = user.id;
 
   ws.userId = userId;
   ws.isAlive = true;
@@ -1142,12 +1709,42 @@ const heartbeat = setInterval(() => {
 }, 30000);
 heartbeat.unref();
 
+/**
+ * Keepalive: BeraHost/Manus instances freeze without public traffic, which
+ * makes the first app load after idle very slow. When PUBLIC_URL is set
+ * (the public site URL, e.g. https://<host>/web/<slug>), ping our own
+ * public /health through the front door every 4 minutes so the instance
+ * stays warm. No-op when PUBLIC_URL is unset (local dev/tests).
+ */
+function startKeepalive() {
+  const publicUrl = String(process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  if (!publicUrl) return null;
+  const target = `${publicUrl}/health`;
+  const ping = async () => {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      const res = await fetch(target, { signal: controller.signal });
+      clearTimeout(timer);
+      if (!res.ok) console.error(`Keepalive ping: HTTP ${res.status}`);
+      await res.arrayBuffer().catch(() => {});
+    } catch (err) {
+      console.error('Keepalive ping failed:', err && err.name);
+    }
+  };
+  const timer = setInterval(ping, 4 * 60 * 1000);
+  timer.unref();
+  console.log('Keepalive self-ping enabled (every 4 min via PUBLIC_URL)');
+  return timer;
+}
+
 async function main() {
   await fs.promises.mkdir(UPLOAD_DIR, { recursive: true });
   await store.init();
   await ensureBeraAi();
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`BeraChat server listening on 0.0.0.0:${PORT} (store: ${store.kind})`);
+    startKeepalive();
   });
 }
 

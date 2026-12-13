@@ -4,13 +4,17 @@
     "@react-native-async-storage/async-storage": "2.2.0",
     "expo": "57.0.24",
     "expo-audio": "~57.0.5",
+    "expo-camera": "~57.0.0",
     "expo-clipboard": "~57.0.0",
     "expo-contacts": "~57.0.0",
+    "expo-image": "~57.0.0",
     "expo-image-picker": "57.0.19",
     "expo-status-bar": "~57.0.1",
     "expo-video": "~57.0.0",
     "react": "19.2.3",
-    "react-native": "0.86.3"
+    "react-native": "0.86.3",
+    "react-native-qrcode-svg": "^6.3.14",
+    "react-native-svg": "^15.12.1"
   },
   "devDependencies": {
     "babel-preset-expo": "~57.0.0"
@@ -23,5 +27,5 @@
     "ios": "expo start --ios",
     "start": "expo start"
   },
-  "version": "1.1.0"
+  "version": "1.2.0"
 }
